@@ -1,0 +1,16 @@
+schema: 1
+name: meet                            # the key a product names it by (contract 3 rule 32)
+kind: service
+
+stacks:
+  meet:                               # the stack's own entry: named as the service
+    compose: docker-compose.yml
+    app:     { service: app, port: 8000, health: /health, ready: /ready }
+    migrate: python -m alembic upgrade head
+    test:    { run: python -m pytest tests/ --junitxml=/tmp/junit.xml, target: test, services: [db] }
+    persistent: true                  # meetings and their events outlive destroy and reinstall (rule 14)
+
+env:
+  POSTGRES_PASSWORD: { source: minted }
+
+report: { health: /health, ready: /ready, logs: json, junit: true }

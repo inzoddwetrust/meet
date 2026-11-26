@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer push cancels the older run of the same branch or pull request,
+# never of main: acceptance reads the CI of every commit of main.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  # The machine whose pridem check reads the repository: its release tag, the
+  # sha256 of its wheel (the pin of the release's install.sh) and of its
+  # requirements.lock at the tag -- the recipe of the machine's README,
+  # "pridem check in a project's CI".
+  PRIDEM_TAG: v0.1.10
+  PRIDEM_WHEEL_SHA256: 300fa81b51577ec2e73f58e7329acaf3b5e820db96ecbd5229154c94d93bc314
+  PRIDEM_LOCK_SHA256: a58fcf190835bda62bd2bd8c2bf875a824137de2bb105c8bfefbe8bea024d7b8
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:f4610795587492cd4fb887c2dc3de301b813278bb6f616992061141b5f15ac36
+        env:
+          POSTGRES_USER: meet
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: meet_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U meet -d meet_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+asyncpg://meet:ci-only-password@127.0.0.1:5432/meet_test
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install from the lock
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --require-hashes -r requirements-dev.lock
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Ruff
+        run: |
+          ruff check . ../probes ../ci
+          ruff format --check . ../probes ../ci
+      - name: Mypy
+        run: |
+          mypy .
+          mypy ../probes ../ci
+      - name: Pytest
+        run: python -m pytest tests/ --junitxml=/tmp/junit.xml
+
+  checks:
+    name: Checks of the repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install from the lock
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --require-hashes -r backend/requirements-dev.lock
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Selftest of the checks
+        run: |
+          python ci/check_image_pins.py --selftest
+          python ci/check_consumer_words.py --selftest
+          python ci/check_config.py --selftest
+      - name: Images pinned by tag and digest
+        run: python ci/check_image_pins.py
+      - name: No word of a consumer
+        run: python ci/check_consumer_words.py
+      - name: primer.yaml, compose and Settings agree
+        run: python ci/check_config.py
+
+  image:
+    name: Image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install from the lock
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --require-hashes -r backend/requirements-dev.lock
+      - name: Pinned base images resolve in the registry
+        # Every pinned name:tag@sha256 must resolve; the digest the tag points
+        # to now is printed beside it, for the record.
+        run: |
+          for ref in $(.venv/bin/python ci/check_image_pins.py --list); do
+            echo "== $ref"
+            docker buildx imagetools inspect "$ref" | grep -m1 '^Digest:'
+            echo "tag now -> $(docker buildx imagetools inspect "${ref%@*}" | grep -m1 '^Digest:')"
+          done
+      - name: Probes of the built image and the compose file
+        run: .venv/bin/python -m pytest probes -v -p no:cacheprovider
+
+  check:
+    name: The repository through pridem check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: pridem, pinned
+        working-directory: ${{ runner.temp }}
+        run: |
+          base=https://github.com/inzoddwetrust/primer
+          wheel="pridem-${PRIDEM_TAG#v}-py3-none-any.whl"
+          curl -fsSLO "$base/releases/download/$PRIDEM_TAG/$wheel"
+          curl -fsSL -o requirements.lock "https://raw.githubusercontent.com/inzoddwetrust/primer/$PRIDEM_TAG/requirements.lock"
+          echo "$PRIDEM_WHEEL_SHA256  $wheel" | sha256sum -c --strict
+          echo "$PRIDEM_LOCK_SHA256  requirements.lock" | sha256sum -c --strict
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install --no-deps "$wheel"
+      - name: pridem check
+        # The directory by its absolute path: pridem check names the verdict's
+        # first step by the directory's name, and "." has none.
+        run: pridem check "$GITHUB_WORKSPACE"
