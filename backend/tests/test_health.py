@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from pathlib import Path
 
 import pytest
 from alembic import command
@@ -122,10 +123,10 @@ def test_ready_only_at_head(
 
 
 def test_health_follows_the_database_without_restart(
-    clean_db: str, settings: Settings
+    clean_db: str, settings: Settings, keys_file: Path
 ) -> None:
     """Measured per request: migrating a running app turns it ready."""
-    for client in client_for(create_app(settings, clean_db)):
+    for client in client_for(create_app(settings, clean_db, keys_file)):
         assert client.get("/ready").status_code == 503
         command.upgrade(alembic_config(), "head")
         assert client.get("/ready").status_code == 200
@@ -133,7 +134,7 @@ def test_health_follows_the_database_without_restart(
 
 
 def test_health_answers_in_bounded_time_when_the_database_is_silent(
-    silent_url: str, settings: Settings
+    silent_url: str, settings: Settings, keys_file: Path
 ) -> None:
     """A database that takes the connection and never answers is given up on
     within the check's timeout.
@@ -142,7 +143,7 @@ def test_health_answers_in_bounded_time_when_the_database_is_silent(
     answers, not ``10.255.255.1``, whose behaviour the network decides (it may
     refuse at once); the bound is protocol 9.5's timeout and a margin.
     """
-    for client in client_for(create_app(settings, silent_url)):
+    for client in client_for(create_app(settings, silent_url, keys_file)):
         started = time.monotonic()
         body = client.get("/health").json()
         elapsed = time.monotonic() - started
@@ -172,11 +173,11 @@ def test_a_database_off_the_head_reports_the_revision_it_stands_at(
 
 
 def test_an_empty_alembic_version_is_db_error(
-    migrated_db: str, settings: Settings
+    migrated_db: str, settings: Settings, keys_file: Path
 ) -> None:
     """Twin EMPTY: the table is there and holds no revision -- not read."""
     execute(migrated_db, "DELETE FROM alembic_version")
-    for client in client_for(create_app(settings, migrated_db)):
+    for client in client_for(create_app(settings, migrated_db, keys_file)):
         body = client.get("/health").json()
         assert body["checks"] == {"db": "error", "schema": "error"}
         assert body["alembic_head"] is None
@@ -235,10 +236,10 @@ def test_a_stack_without_migrations_reports_no_head() -> None:
 
 
 def test_health_never_waits_longer_than_a_check(
-    silent_url: str, settings: Settings
+    silent_url: str, settings: Settings, keys_file: Path
 ) -> None:
     """A silent database leaves /ready as fast as /health."""
-    for client in client_for(create_app(settings, silent_url)):
+    for client in client_for(create_app(settings, silent_url, keys_file)):
         started = time.monotonic()
         assert client.get("/ready").status_code == 503
         assert time.monotonic() - started < PROTOCOL_CHECK_TIMEOUT_S + 1.5

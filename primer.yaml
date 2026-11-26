@@ -12,5 +12,8 @@ stacks:
 
 env:
   POSTGRES_PASSWORD: { source: minted }
+  # the consumers and their keys, one "<consumer id>:<key>" per line; the app
+  # reads the file at this path (app/consumers.py, CONSUMER_KEYS_FILE)
+  MEET_CONSUMER_KEYS: { source: asked, file: { path: /run/secrets/consumer_keys } }
 
 report: { health: /health, ready: /ready, logs: json, junit: true }

@@ -13,21 +13,27 @@ each with a safe default of meet. The deploy machine of Primer installs it from
 
 - `primer.yaml` -- what the machine installs: the stack `meet`
   (`docker-compose.yml`), its services `app` and `db`; `persistent: true` --
-  the database outlives `destroy` and `reinstall`. The only key of its
-  environment is `POSTGRES_PASSWORD`, minted by the machine.
+  the database outlives `destroy` and `reinstall`. Its environment:
+  `POSTGRES_PASSWORD`, minted by the machine, and `MEET_CONSUMER_KEYS`, a
+  secret file the owner gives in the passport -- the consumers of meet and
+  their keys, one `<consumer id>:<key>` per line, one or two keys each; the
+  app reads it at `/run/secrets/consumer_keys` once at start and does not
+  start on a file it cannot use.
 - `backend/` -- the app: FastAPI, SQLAlchemy (async), Postgres, alembic.
   `primer_report/` serves `/health` and `/ready` and writes JSON logs with
   `X-Request-ID` -- a copy of `primer-blank@754f856:backend/primer_report`,
   byte for byte. `/health` reports the edition `standard` and the modules
   `meetings`, `entry`, `events`; `/ready` is 200 only when the database is at
-  the head of the migrations.
+  the head of the migrations. The tables -- meetings, rooms, participants,
+  events -- hold every row with its consumer, and `app/store.py` reads and
+  writes them for one consumer at a time.
 - `probes/` -- checks of the built image and of the compose file; they need
   a docker daemon.
 - `ci/` -- checks of the repository, each with `--selftest`:
   `check_image_pins.py` (every image pinned by tag and digest),
   `check_consumer_words.py` (no word of a consumer of meet anywhere in the
-  repository), `check_config.py` (`primer.yaml`, compose and the app's
-  settings agree).
+  repository), `check_config.py` (`primer.yaml`, compose, the app's
+  settings and the paths of its secret files agree).
 
 CI (`.github/workflows/ci.yml`) runs four jobs: backend (ruff, mypy, pytest
 against Postgres), checks of the repository, image (the pins resolve, the

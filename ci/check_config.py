@@ -6,7 +6,7 @@
 A key of the configuration lives in several places at once (par0 14): ``env``
 of ``primer.yaml``, the compose file, the settings of the app. ``pridem check``
 reads ``primer.yaml`` and compose each by the machine's rules, but not every
-place against the others. This check does, three ways:
+place against the others. This check does, four ways:
 
 a) every key of ``env`` is a variable of the compose file of a stack (``${KEY``)
    or a secret file (``asked`` with ``file``: no variable, read by its path);
@@ -15,7 +15,10 @@ b) the ``app`` service and every ``test.services`` of a stack are services of
    (``test-service-unknown``), not in ``pridem check``;
 c) every required field of ``Settings`` (no default) comes in the environment
    of the ``app`` service in compose, or is one the machine sets itself
-   (``MACHINE_SETS``, each with its source).
+   (``MACHINE_SETS``, each with its source);
+d) every secret file of ``env`` is read by the code at its ``file.path``: the
+   constant ``SECRET_FILES`` names for it holds that same path, and no
+   constant there stands for a key ``env`` does not declare as a file.
 
 Nothing checked is a problem too: a check that finds no key, no service or no
 required field to check proves nothing.
@@ -34,6 +37,12 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 PRIMER_YAML = "primer.yaml"
 SETTINGS_FILE = "backend/app/config.py"
+
+# A secret file of env -> the module that reads it and the constant of its
+# path there (par0 14: the app reads a secret file by the path of primer.yaml).
+SECRET_FILES = {
+    "MEET_CONSUMER_KEYS": ("backend/app/consumers.py", "CONSUMER_KEYS_FILE"),
+}
 
 # Variables of the app the machine sets itself, not compose: the build
 # arguments of every build, which the Dockerfile turns into the image's
@@ -79,6 +88,43 @@ def _environment(service: dict[str, object]) -> set[str]:
     if isinstance(env, list):
         return {str(item).split("=", 1)[0] for item in env}
     return set()
+
+
+def _module_constant(root: Path, module_file: str, name: str) -> object:
+    file = root / module_file
+    spec = importlib.util.spec_from_file_location("_checked_module", file)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"{module_file} cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if not hasattr(module, name):
+        raise ValueError(f"{module_file} has no {name}")
+    value: object = getattr(module, name)
+    return value
+
+
+def secret_file_problems(root: Path, env: dict[str, object]) -> list[str]:
+    """(d): every secret file of ``env`` is read at its path, and only they."""
+    problems: list[str] = []
+    files = {
+        key: _mapping(_mapping(raw, f"env.{key}")["file"], f"env.{key}.file")
+        for key, raw in env.items()
+        if "file" in _mapping(raw, f"env.{key}")
+    }
+    for key, declared in files.items():
+        if key not in SECRET_FILES:
+            problems.append(f"env.{key} is a secret file no code is known to read")
+            continue
+        module_file, constant = SECRET_FILES[key]
+        path = str(_module_constant(root, module_file, constant))
+        if path != declared.get("path"):
+            problems.append(
+                f"env.{key}: primer.yaml mounts it at {declared.get('path')!r},"
+                f" {module_file} {constant} reads {path!r}"
+            )
+    for key in SECRET_FILES.keys() - files.keys():
+        problems.append(f"{key}: the code reads a secret file env does not declare")
+    return problems
 
 
 def required_settings(root: Path) -> list[str]:
@@ -148,6 +194,7 @@ def collect(root: Path) -> list[str]:
             continue
         if key not in used:
             problems.append(f"env.{key} is no variable of any compose file")
+    problems += secret_file_problems(root, env)
 
     required = required_settings(root)
     if not required:
@@ -201,7 +248,7 @@ def _setting_without_variable(root: Path) -> None:
     )
 
 
-def _secret_file(root: Path) -> None:
+def _secret_file_unread(root: Path) -> None:
     file = root / PRIMER_YAML
     text = file.read_text(encoding="utf-8")
     file.write_text(
@@ -212,6 +259,26 @@ def _secret_file(root: Path) -> None:
         ),
         encoding="utf-8",
     )
+
+
+def _secret_file_other_path(root: Path) -> None:
+    file = root / SECRET_FILES["MEET_CONSUMER_KEYS"][0]
+    text = file.read_text(encoding="utf-8")
+    file.write_text(
+        text.replace('Path("/run/secrets/consumer_keys")', 'Path("/run/other")', 1),
+        encoding="utf-8",
+    )
+
+
+def _secret_file_undeclared(root: Path) -> None:
+    file = root / PRIMER_YAML
+    text = file.read_text(encoding="utf-8")
+    kept = [
+        line
+        for line in text.splitlines(keepends=True)
+        if "MEET_CONSUMER_KEYS" not in line
+    ]
+    file.write_text("".join(kept), encoding="utf-8")
 
 
 def _setting_from_compose(root: Path) -> None:
@@ -234,15 +301,22 @@ DEFECTS: dict[str, Callable[[Path], None]] = {
     "test.services naming no service": _test_service_unknown,
     "app.service naming no service": _app_unknown,
     "a required setting no one sets": _setting_without_variable,
+    "a secret file no code reads": _secret_file_unread,
+    "the code reads a secret file at another path": _secret_file_other_path,
+    "the code reads a secret file env does not declare": _secret_file_undeclared,
 }
 
 # planted clean change -> the change; each must pass.
 CLEAN: dict[str, Callable[[Path], None]] = {
-    "a secret file, no variable": _secret_file,
     "a required setting compose gives the app": _setting_from_compose,
 }
 
-COPIED = (PRIMER_YAML, "docker-compose.yml", SETTINGS_FILE)
+COPIED = (
+    PRIMER_YAML,
+    "docker-compose.yml",
+    SETTINGS_FILE,
+    *(module for module, _ in SECRET_FILES.values()),
+)
 
 
 def selftest(root: Path) -> int:

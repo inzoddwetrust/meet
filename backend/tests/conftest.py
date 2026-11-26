@@ -1,4 +1,4 @@
-"""Fixtures: the test database in a known state, settings, the app.
+"""Fixtures: the test database in a known state, settings, consumer keys, the app.
 
 The suite runs only against a database whose name ends with ``_test``: on a
 box the machine runs it in a throwaway container against an isolated database
@@ -8,6 +8,7 @@ guard against a wrong ``DATABASE_URL``.
 
 import asyncio
 import os
+import secrets
 import socket
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from pathlib import Path
@@ -143,21 +144,40 @@ def client_for(app: ASGIApp) -> Iterator[TestClient]:
         yield client
 
 
-@pytest.fixture
-def client_at_head(migrated_db: str, settings: Settings) -> Iterator[TestClient]:
-    yield from client_for(create_app(settings, migrated_db))
+def new_key() -> str:
+    """A consumer key for a test, made at run time: no key is in the repo."""
+    return secrets.token_urlsafe(32)
 
 
 @pytest.fixture
-def client_not_migrated(clean_db: str, settings: Settings) -> Iterator[TestClient]:
-    yield from client_for(create_app(settings, clean_db))
+def keys_file(tmp_path: Path) -> Path:
+    """A consumer keys file of one consumer with one key (DM-174)."""
+    file = tmp_path / "consumer_keys"
+    file.write_text(f"alpha:{new_key()}\n", encoding="utf-8")
+    return file
 
 
 @pytest.fixture
-def client_off_head(migrated_db: str, settings: Settings) -> Iterator[TestClient]:
+def client_at_head(
+    migrated_db: str, settings: Settings, keys_file: Path
+) -> Iterator[TestClient]:
+    yield from client_for(create_app(settings, migrated_db, keys_file))
+
+
+@pytest.fixture
+def client_not_migrated(
+    clean_db: str, settings: Settings, keys_file: Path
+) -> Iterator[TestClient]:
+    yield from client_for(create_app(settings, clean_db, keys_file))
+
+
+@pytest.fixture
+def client_off_head(
+    migrated_db: str, settings: Settings, keys_file: Path
+) -> Iterator[TestClient]:
     """Marked by alembic, at a revision that is not the head."""
     execute(migrated_db, "UPDATE alembic_version SET version_num = '0000'")
-    yield from client_for(create_app(settings, migrated_db))
+    yield from client_for(create_app(settings, migrated_db, keys_file))
 
 
 def report_app(
@@ -184,5 +204,7 @@ def report_app(
 
 
 @pytest.fixture
-def client_db_down(unreachable_url: str, settings: Settings) -> Iterator[TestClient]:
-    yield from client_for(create_app(settings, unreachable_url))
+def client_db_down(
+    unreachable_url: str, settings: Settings, keys_file: Path
+) -> Iterator[TestClient]:
+    yield from client_for(create_app(settings, unreachable_url, keys_file))

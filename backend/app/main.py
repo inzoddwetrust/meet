@@ -8,11 +8,13 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from functools import partial
+from pathlib import Path
 
 from fastapi import FastAPI
 from starlette.types import ASGIApp
 
 from app.config import Settings
+from app.consumers import CONSUMER_KEYS_FILE, load
 from app.database import at_head, database_url, make_engine, read_revision, script_head
 from primer_report import Limits, PrimerReport, Seams
 
@@ -31,9 +33,16 @@ MAX_UPLOAD_MB = 1
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None, url: str | None = None) -> ASGIApp:
-    """Build the app; settings and database URL default to the environment."""
+def create_app(
+    settings: Settings | None = None,
+    url: str | None = None,
+    keys_file: Path = CONSUMER_KEYS_FILE,
+) -> ASGIApp:
+    """Build the app; settings and database URL default to the environment,
+    the consumer keys to the secret file. A keys file that cannot be used
+    stops the build with ``ConsumerKeysError``, which holds no key."""
     settings = settings or Settings()
+    consumers = load(keys_file)
     engine = make_engine(url or database_url())
     head = script_head()
 
@@ -45,13 +54,18 @@ def create_app(settings: Settings | None = None, url: str | None = None) -> ASGI
             head,
             extra={
                 "event": "app.started",
-                "ctx": {"edition": EDITION, "script_head": head},
+                "ctx": {
+                    "edition": EDITION,
+                    "script_head": head,
+                    "consumers": len(consumers.ids),
+                },
             },
         )
         yield
         await engine.dispose()
 
     app = FastAPI(title=SERVICE, lifespan=lifespan)
+    app.state.consumers = consumers
     report = PrimerReport(
         service=SERVICE,
         release=settings.release,

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -18,6 +19,7 @@ from app.database import script_head
 from primer_report import FAILED_EVENT, JsonFormatter
 from tests.conftest import BACKEND, COMMIT, RELEASE
 from tests.failing import FAILING_FACTORY, FAILING_MESSAGE, FAILING_PATH
+from tests.served import KEYS_FILE_VARIABLE, SERVED_FACTORY
 
 # Protocol 9.4, written out here and not imported from primer_report.
 FIELDS = ["ts", "level", "service", "release", "request_id", "event", "msg"]
@@ -37,13 +39,16 @@ def _free_port() -> int:
 def _serve_and_log(
     database_url: str,
     requests: list[dict[str, str]],
-    factory: str = "app.main:create_app",
+    keys_file: Path,
+    factory: str = SERVED_FACTORY,
     path: str = "/health",
 ) -> tuple[list[str], str, list[str]]:
     """Run the image's server command, send ``requests`` to ``path``, stop it.
 
-    ``factory`` is what ``uvicorn --factory`` builds: the image's, unless a
-    test needs a route the product does not have.
+    ``factory`` is what ``uvicorn --factory`` builds: the image's on the
+    test's ``keys_file`` (``tests.served``), unless a test needs a route the
+    product does not have. Changed by DM-174: ``create_app()`` reads the
+    consumer keys at start, from a path a test cannot write.
 
     Returns stdout lines, stderr and the response request ids. Output is read
     only after the process exits, so buffering cannot reorder or lose it; the
@@ -56,6 +61,7 @@ def _serve_and_log(
         PRIMER_RELEASE=RELEASE,
         PRIMER_COMMIT=COMMIT,
     )
+    env[KEYS_FILE_VARIABLE] = str(keys_file)
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -98,7 +104,9 @@ def _serve_and_log(
     return out.splitlines(), err, ids
 
 
-def test_probe_DM_26_logs_are_json_with_fixed_fields(unreachable_url: str) -> None:
+def test_probe_DM_26_logs_are_json_with_fixed_fields(
+    unreachable_url: str, keys_file: Path
+) -> None:
     """Every line: the seven fields of protocol 9.4 and, given, ``ctx`` last.
 
     Changed by DM-66 (protocol 9.1/9.4 v1.7: the optional ``details``,
@@ -112,6 +120,9 @@ def test_probe_DM_26_logs_are_json_with_fixed_fields(unreachable_url: str) -> No
 
     Changed by DM-173: the service is ``meet`` and its one edition
     ``standard`` is fixed in the code -- names only.
+
+    Changed by DM-174: ``app.started`` carries the number of consumers of
+    the keys file too -- the number, never an id or a key.
     """
     sent = [
         {},
@@ -120,7 +131,7 @@ def test_probe_DM_26_logs_are_json_with_fixed_fields(unreachable_url: str) -> No
         {"X-Request-ID": "has space"},
         {"X-Request-ID": "x" * 129},
     ]
-    lines, err, ids = _serve_and_log(unreachable_url, sent)
+    lines, err, ids = _serve_and_log(unreachable_url, sent, keys_file)
 
     assert err == ""
     assert lines
@@ -142,7 +153,11 @@ def test_probe_DM_26_logs_are_json_with_fixed_fields(unreachable_url: str) -> No
     started = [r for r in records if r["event"] == "app.started"]
     assert len(started) == 1
     assert started[0]["request_id"] is None
-    assert started[0][CTX] == {"edition": "standard", "script_head": script_head()}
+    assert started[0][CTX] == {
+        "edition": "standard",
+        "script_head": script_head(),
+        "consumers": 1,
+    }
 
     access = [
         r for r in records if r["event"] == "uvicorn.access" and "/health" in r["msg"]
@@ -245,7 +260,7 @@ def test_a_ctx_over_8_kb_is_written_whole(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_probe_DM_74_500_carries_request_id_and_its_failure_line(
-    unreachable_url: str,
+    unreachable_url: str, keys_file: Path
 ) -> None:
     """A request the application fails: its ``500`` carries ``X-Request-ID``,
     and the line of the failure carries the request's id (protocol 9.4, 9.6).
@@ -263,7 +278,7 @@ def test_probe_DM_74_500_carries_request_id_and_its_failure_line(
         {},
     ]
     lines, err, ids = _serve_and_log(
-        unreachable_url, sent, factory=FAILING_FACTORY, path=FAILING_PATH
+        unreachable_url, sent, keys_file, factory=FAILING_FACTORY, path=FAILING_PATH
     )
 
     assert err == ""
