@@ -22,6 +22,8 @@ and then answer about the closed meeting. No answer depends on whether the
 closing of terms (DM-215) has come by yet.
 """
 
+import asyncio
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -34,6 +36,15 @@ from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.models import events, meetings, participants, rooms
+
+logger = logging.getLogger(__name__)
+
+# The closing of terms (DM-215): a pass at start, then one every
+# TERM_INTERVAL_S; a meeting nobody touches is closed at most
+# TERM_DELAY_BOUND_S after its term -- the interval and a pass, with room.
+TERM_INTERVAL_S = 15.0
+TERM_DELAY_BOUND_S = 30.0
+TERM_BATCH = 100
 
 Role = Literal["host", "participant"]
 ClosedBy = Literal["host", "term", "consumer"]
@@ -471,3 +482,95 @@ async def meeting_events(
             .order_by(events.c.id)
         )
         return [Event(**row._mapping) for row in result]
+
+
+async def close_due(engine: AsyncEngine, batch: int = TERM_BATCH) -> list[UUID]:
+    """Close by term every open meeting whose term has come -- of every
+    consumer, each as its own -- and return their ids (DM-215).
+
+    A batch of rows is taken ``FOR NO KEY UPDATE SKIP LOCKED``: a row another
+    path holds (a touch, a change, a close) is left to it, and a second pass
+    at the same time takes other rows. Each meeting is closed as
+    ``close_meeting`` closes by term -- at ``closes_at`` -- under its own
+    savepoint: an error on one rolls back that one only, is written as a
+    ``term.close_failed`` line, and the others go on. Batches follow while
+    any meeting is due.
+    """
+    closed: list[UUID] = []
+    failed: set[UUID] = set()
+    while True:
+        async with engine.begin() as conn:
+            due = (
+                await conn.execute(
+                    select(meetings.c.id, meetings.c.consumer_id, meetings.c.closes_at)
+                    .where(
+                        meetings.c.closed_at.is_(None),
+                        meetings.c.closes_at <= func.now(),
+                        # one that failed in this pass waits for the next
+                        meetings.c.id.not_in(failed),
+                    )
+                    .order_by(meetings.c.closes_at, meetings.c.id)
+                    .limit(batch)
+                    .with_for_update(key_share=True, skip_locked=True)
+                )
+            ).all()
+            if not due:
+                return closed
+            done: list[tuple[UUID, str]] = []
+            for meeting_id, consumer, closes_at in due:
+                try:
+                    async with conn.begin_nested():
+                        await _close(conn, consumer, meeting_id, "term", closes_at)
+                except Exception:
+                    failed.add(meeting_id)
+                    logger.exception(
+                        "closing meeting %s by term failed",
+                        meeting_id,
+                        extra={
+                            "event": "term.close_failed",
+                            "ctx": {"meeting_id": str(meeting_id)},
+                        },
+                    )
+                else:
+                    done.append((meeting_id, consumer))
+        for meeting_id, consumer in done:
+            closed.append(meeting_id)
+            logger.info(
+                "meeting %s closed by term",
+                meeting_id,
+                extra={
+                    "event": "term.closed",
+                    "ctx": {"meeting_id": str(meeting_id), "consumer_id": consumer},
+                },
+            )
+
+
+async def run_term_closing(
+    engine: AsyncEngine, interval: float = TERM_INTERVAL_S
+) -> None:
+    """The closing of terms: a pass now, then one every ``interval``, until
+    cancelled. An error of a pass is written as a ``term.pass_failed`` line
+    and the next pass comes as usual: the loop ends by cancelling only."""
+    while True:
+        try:
+            await close_due(engine)
+        except Exception:
+            logger.exception(
+                "a pass of the closing of terms failed",
+                extra={"event": "term.pass_failed"},
+            )
+        await asyncio.sleep(interval)
+
+
+def report_loop_end(task: asyncio.Task[None]) -> None:
+    """The done callback of the loop: an end that is no cancelling is a
+    ``term.loop_died`` line with its cause -- the loop never dies quietly."""
+    if task.cancelled():
+        return
+    error = task.exception()
+    logger.error(
+        "the closing of terms stopped: %r",
+        error,
+        exc_info=error,
+        extra={"event": "term.loop_died"},
+    )

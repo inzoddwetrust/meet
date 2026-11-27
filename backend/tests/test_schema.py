@@ -45,25 +45,52 @@ def _with_a_meeting(url: str) -> None:
     asyncio.run(run())
 
 
-def test_the_migration_cycle_on_an_empty_database(clean_db: str) -> None:
-    command.upgrade(alembic_config(), "head")
-    assert _tables(clean_db) == TABLES
-    command.downgrade(alembic_config(), "-1")
-    assert query_scalar(clean_db, "SELECT version_num FROM alembic_version") == "0001"
-    assert _tables(clean_db) == "alembic_version"
-    command.upgrade(alembic_config(), "head")
-    assert _tables(clean_db) == TABLES
-    assert query_scalar(clean_db, "SELECT version_num FROM alembic_version") == (
-        script_head()
+def _open_term_index(url: str) -> object:
+    return query_scalar(
+        url,
+        "SELECT indexdef FROM pg_indexes"
+        " WHERE indexname = 'meetings_open_closes_at_idx'",
     )
 
 
+def _version(url: str) -> object:
+    return query_scalar(url, "SELECT version_num FROM alembic_version")
+
+
+def test_the_migration_cycle_on_an_empty_database(clean_db: str) -> None:
+    """Changed by DM-215: the last revision is 0003, the index of open
+    meetings by term, so ``downgrade -1`` takes off the index alone; the
+    tables of 0002 go with ``downgrade 0001``, checked after it."""
+    command.upgrade(alembic_config(), "head")
+    assert _tables(clean_db) == TABLES
+    assert "WHERE (closed_at IS NULL)" in str(_open_term_index(clean_db))
+    command.downgrade(alembic_config(), "-1")
+    assert _version(clean_db) == "0002"
+    assert _tables(clean_db) == TABLES
+    assert _open_term_index(clean_db) is None
+    command.upgrade(alembic_config(), "head")
+    assert _version(clean_db) == script_head()
+    assert _open_term_index(clean_db) is not None
+    command.downgrade(alembic_config(), "0001")
+    assert _tables(clean_db) == "alembic_version"
+    command.upgrade(alembic_config(), "head")
+    assert _tables(clean_db) == TABLES
+
+
 def test_the_migration_cycle_on_a_database_with_data(clean_db: str) -> None:
+    """Changed by DM-215: ``downgrade -1`` takes off the index of 0003 and
+    keeps the data; ``downgrade 0001`` takes off the tables, as before."""
     command.upgrade(alembic_config(), "head")
     _with_a_meeting(clean_db)
     assert query_scalar(clean_db, "SELECT count(*) FROM meetings") == 1
     assert query_scalar(clean_db, "SELECT count(*) FROM rooms") == 1
     command.downgrade(alembic_config(), "-1")
+    assert _open_term_index(clean_db) is None
+    assert query_scalar(clean_db, "SELECT count(*) FROM meetings") == 1
+    command.upgrade(alembic_config(), "head")
+    assert _open_term_index(clean_db) is not None
+    assert query_scalar(clean_db, "SELECT count(*) FROM meetings") == 1
+    command.downgrade(alembic_config(), "0001")
     assert _tables(clean_db) == "alembic_version"
     command.upgrade(alembic_config(), "head")
     assert query_scalar(clean_db, "SELECT count(*) FROM meetings") == 0

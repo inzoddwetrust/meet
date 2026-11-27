@@ -293,8 +293,16 @@ def test_probe_DM_74_500_carries_request_id_and_its_failure_line(
         assert record["level"] == "error"
         assert FAILING_PATH in record["msg"]
         assert f"RuntimeError: {FAILING_MESSAGE}" in record["msg"]
-    errors = [r for r in records if r["level"] in ("error", "critical")]
+    # Changed by DM-215: the closing of terms writes its own error lines on a
+    # database out of reach -- outside any request, ``request_id`` null. The
+    # request's error lines are its failure lines only.
+    errors = [
+        r
+        for r in records
+        if r["level"] in ("error", "critical") and r["request_id"] is not None
+    ]
     assert errors == failed
+    assert [r for r in records if r["event"] == "term.pass_failed"]
     access = [r for r in records if r["event"] == "uvicorn.access"]
     assert [r["request_id"] for r in access if FAILING_PATH in r["msg"]] == ids
     assert all(" 500" in r["msg"] for r in access if FAILING_PATH in r["msg"])

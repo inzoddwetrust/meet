@@ -4,6 +4,7 @@ The factory returns the app inside the request-id middleware of
 ``primer_report`` (``PrimerReport.install``), not the ``FastAPI`` object.
 """
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -17,6 +18,7 @@ from app.api import install_api
 from app.config import Settings
 from app.consumers import CONSUMER_KEYS_FILE, load
 from app.database import at_head, database_url, make_engine, read_revision, script_head
+from app.store import report_loop_end, run_term_closing
 from primer_report import Limits, PrimerReport, Seams
 
 SERVICE = "meet"
@@ -62,8 +64,16 @@ def create_app(
                 },
             },
         )
-        yield
-        await engine.dispose()
+        # The closing of terms (DM-215): runs while the app runs, stops
+        # before the engine goes; a batch it was in rolls back whole.
+        closing = asyncio.create_task(run_term_closing(engine))
+        closing.add_done_callback(report_loop_end)
+        try:
+            yield
+        finally:
+            closing.cancel()
+            await asyncio.gather(closing, return_exceptions=True)
+            await engine.dispose()
 
     app = FastAPI(title=SERVICE, lifespan=lifespan)
     app.state.consumers = consumers

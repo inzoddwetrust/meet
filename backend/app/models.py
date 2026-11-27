@@ -88,6 +88,12 @@ meetings = Table(
         f" AND {_one_of('closed_by', CLOSED_BY)})",
         name="meetings_closed_check",
     ),
+    # The closing of terms reads the open meetings by their term (DM-215).
+    Index(
+        "meetings_open_closes_at_idx",
+        "closes_at",
+        postgresql_where=text("closed_at IS NULL"),
+    ),
     Index(
         "meetings_consumer_id_creation_key_key",
         "consumer_id",
