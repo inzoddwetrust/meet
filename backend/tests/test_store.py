@@ -34,7 +34,9 @@ from app.store import (
 
 ALPHA = "alpha"
 BETA = "beta"
-NOW = datetime(2026, 11, 27, 12, 0, tzinfo=UTC)
+# Now, to the second: a fixed date would put the terms of PARAMS in the past
+# some day, and a touched meeting whose term has come is closed (DM-175).
+NOW = datetime.now(UTC).replace(microsecond=0)
 PARAMS = MeetingParams(max_participants=2, closes_at=NOW + timedelta(days=5))
 
 # How long a test waits to see a transaction wait on a lock; a deadlock is
@@ -67,8 +69,24 @@ async def count(engine: AsyncEngine, statement: str, **params: object) -> int:
     return int(found)
 
 
+async def new_meeting(
+    engine: AsyncEngine,
+    consumer: str,
+    params: MeetingParams,
+    creation_key: str | None = None,
+) -> Meeting:
+    """``create_meeting`` without its ``created``: these tests read the meeting.
+
+    Changed by DM-175: ``create_meeting`` returns the pair (meeting, created
+    now); ``test_a_creation_key_repeated_returns_the_same_meeting`` checks the
+    second.
+    """
+    meeting, _ = await create_meeting(engine, consumer, params, creation_key)
+    return meeting
+
+
 async def _meeting_with_people(engine: AsyncEngine) -> Meeting:
-    meeting = await create_meeting(engine, ALPHA, PARAMS)
+    meeting = await new_meeting(engine, ALPHA, PARAMS)
     await ensure_participant(engine, ALPHA, meeting.id, "p-1", "participant")
     await ensure_participant(engine, ALPHA, meeting.id, "h-1", "host")
     return meeting
@@ -79,7 +97,7 @@ async def _meeting_with_people(engine: AsyncEngine) -> Meeting:
 
 def test_a_meeting_is_created_with_its_main_room(engine: AsyncEngine) -> None:
     async def work() -> tuple[Meeting, Meeting | None, int]:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         read = await get_meeting(engine, ALPHA, meeting.id)
         rooms = await count(
             engine,
@@ -99,7 +117,7 @@ def test_the_defaults_of_a_meeting(engine: AsyncEngine) -> None:
     """Without the optional parameters: participants wait for the host, and
     entry is not held back for either role (TZ 5.3)."""
     params = MeetingParams(max_participants=1, closes_at=NOW)
-    meeting = run(engine, lambda: create_meeting(engine, ALPHA, params))
+    meeting = run(engine, lambda: new_meeting(engine, ALPHA, params))
     assert meeting.params.wait_for_host is True
     assert meeting.params.host_entry_from is None
     assert meeting.params.participant_entry_from is None
@@ -123,7 +141,7 @@ def test_a_limit_below_one_is_refused_and_nothing_written(
 ) -> None:
     params = MeetingParams(max_participants=limit, closes_at=NOW)
     with pytest.raises(IntegrityError, match="meetings_max_participants_check"):
-        run(engine, lambda: create_meeting(engine, ALPHA, params))
+        run(engine, lambda: new_meeting(engine, ALPHA, params))
     assert run(engine, lambda: count(engine, "SELECT count(*) FROM meetings")) == 0
 
 
@@ -135,12 +153,12 @@ def test_the_entry_times_by_role_are_kept(engine: AsyncEngine) -> None:
         host_entry_from=NOW - timedelta(minutes=15),
         participant_entry_from=NOW - timedelta(minutes=5),
     )
-    meeting = run(engine, lambda: create_meeting(engine, ALPHA, params))
+    meeting = run(engine, lambda: new_meeting(engine, ALPHA, params))
     assert meeting.params == params
 
 
 def test_a_creation_key_repeated_returns_the_same_meeting(engine: AsyncEngine) -> None:
-    async def work() -> tuple[Meeting, Meeting, int, int]:
+    async def work() -> tuple[tuple[Meeting, bool], tuple[Meeting, bool], int, int]:
         first = await create_meeting(engine, ALPHA, PARAMS, creation_key="lesson-1")
         again = await create_meeting(engine, ALPHA, PARAMS, creation_key="lesson-1")
         meetings = await count(engine, "SELECT count(*) FROM meetings")
@@ -148,7 +166,8 @@ def test_a_creation_key_repeated_returns_the_same_meeting(engine: AsyncEngine) -
         return first, again, meetings, rooms
 
     first, again, meetings, rooms = run(engine, work)
-    assert again == first
+    assert first[1] is True
+    assert again == (first[0], False)
     assert (meetings, rooms) == (1, 1)
 
 
@@ -156,8 +175,8 @@ def test_a_creation_key_with_other_parameters_is_refused(engine: AsyncEngine) ->
     other = MeetingParams(max_participants=9, closes_at=PARAMS.closes_at)
 
     async def work() -> None:
-        await create_meeting(engine, ALPHA, PARAMS, creation_key="lesson-1")
-        await create_meeting(engine, ALPHA, other, creation_key="lesson-1")
+        await new_meeting(engine, ALPHA, PARAMS, creation_key="lesson-1")
+        await new_meeting(engine, ALPHA, other, creation_key="lesson-1")
 
     with pytest.raises(CreationKeyReused):
         run(engine, work)
@@ -169,8 +188,8 @@ def test_without_a_creation_key_a_repeat_is_a_second_meeting(
 ) -> None:
     async def work() -> tuple[Meeting, Meeting]:
         return (
-            await create_meeting(engine, ALPHA, PARAMS),
-            await create_meeting(engine, ALPHA, PARAMS),
+            await new_meeting(engine, ALPHA, PARAMS),
+            await new_meeting(engine, ALPHA, PARAMS),
         )
 
     first, second = run(engine, work)
@@ -182,9 +201,9 @@ def test_isolation_creation_keys_are_each_consumers_own(engine: AsyncEngine) -> 
     one of the two."""
 
     async def work() -> tuple[Meeting, Meeting, Meeting, int]:
-        mine = await create_meeting(engine, ALPHA, PARAMS, creation_key="lesson-1")
-        theirs = await create_meeting(engine, BETA, PARAMS, creation_key="lesson-1")
-        again = await create_meeting(engine, ALPHA, PARAMS, creation_key="lesson-1")
+        mine = await new_meeting(engine, ALPHA, PARAMS, creation_key="lesson-1")
+        theirs = await new_meeting(engine, BETA, PARAMS, creation_key="lesson-1")
+        again = await new_meeting(engine, ALPHA, PARAMS, creation_key="lesson-1")
         return mine, theirs, again, await count(engine, "SELECT count(*) FROM meetings")
 
     mine, theirs, again, meetings = run(engine, work)
@@ -195,7 +214,7 @@ def test_isolation_creation_keys_are_each_consumers_own(engine: AsyncEngine) -> 
 
 def test_isolation_a_meeting_is_read_by_its_consumer_only(engine: AsyncEngine) -> None:
     async def work() -> tuple[Meeting, Meeting | None, Meeting | None]:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         return (
             meeting,
             await get_meeting(engine, ALPHA, meeting.id),
@@ -237,7 +256,7 @@ def test_two_creations_at_once_with_one_key_make_one_meeting(
                 {"m": held},
             )
             racing = asyncio.create_task(
-                create_meeting(engine, ALPHA, PARAMS, creation_key="k")
+                new_meeting(engine, ALPHA, PARAMS, creation_key="k")
             )
             await wait_for_lock(engine, holder)
             await holder.commit()
@@ -254,7 +273,7 @@ def test_two_creations_at_once_with_one_key_make_one_meeting(
 
 def test_a_child_room_is_added(engine: AsyncEngine) -> None:
     async def work() -> tuple[UUID | None, int]:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         room = await add_room(engine, ALPHA, meeting.id)
         children = await count(
             engine,
@@ -270,7 +289,7 @@ def test_a_child_room_is_added(engine: AsyncEngine) -> None:
 
 def test_a_closed_meeting_takes_no_room(engine: AsyncEngine) -> None:
     async def work() -> UUID:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         await close_meeting(engine, ALPHA, meeting.id, "host", NOW)
         return meeting.id
 
@@ -284,7 +303,7 @@ def test_isolation_a_room_is_added_by_the_meetings_consumer_only(
     engine: AsyncEngine,
 ) -> None:
     async def work() -> tuple[UUID | None, UUID | None, int]:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         theirs = await add_room(engine, BETA, meeting.id)
         mine = await add_room(engine, ALPHA, meeting.id)
         return theirs, mine, await count(engine, "SELECT count(*) FROM rooms")
@@ -301,7 +320,7 @@ def test_a_room_cannot_point_at_a_meeting_of_another_consumer(
     """The schema itself: a row of ``beta`` naming alpha's meeting."""
 
     async def work() -> None:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         async with engine.begin() as conn:
             await conn.execute(
                 text(
@@ -323,7 +342,7 @@ def test_a_room_waits_for_a_close_in_progress_and_is_refused(
     meeting."""
 
     async def work() -> tuple[BaseException | UUID | None, int]:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         async with engine.connect() as closer:
             await closer.begin()
             await lock_meeting(closer, meeting.id)
@@ -354,7 +373,7 @@ def test_a_room_waits_for_a_close_in_progress_and_is_refused(
 
 def test_a_participant_is_written_once(engine: AsyncEngine) -> None:
     async def work() -> tuple[bool | None, bool | None, bool | None, int]:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         first = await ensure_participant(
             engine, ALPHA, meeting.id, "p-1", "participant"
         )
@@ -376,7 +395,7 @@ def test_a_participant_is_written_once(engine: AsyncEngine) -> None:
 
 def test_a_participant_with_another_role_is_refused(engine: AsyncEngine) -> None:
     async def work() -> None:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         await ensure_participant(engine, ALPHA, meeting.id, "p-1", "participant")
         await ensure_participant(engine, ALPHA, meeting.id, "p-1", "host")
 
@@ -396,7 +415,7 @@ def test_a_participant_with_another_role_is_refused(engine: AsyncEngine) -> None
 def test_one_id_in_two_meetings_is_two_participants(engine: AsyncEngine) -> None:
     async def work() -> int:
         for _ in range(2):
-            meeting = await create_meeting(engine, ALPHA, PARAMS)
+            meeting = await new_meeting(engine, ALPHA, PARAMS)
             await ensure_participant(engine, ALPHA, meeting.id, "p-1", "host")
         return await count(engine, "SELECT count(*) FROM participants")
 
@@ -407,7 +426,7 @@ def test_isolation_a_participant_is_written_by_the_meetings_consumer_only(
     engine: AsyncEngine,
 ) -> None:
     async def work() -> tuple[bool | None, bool | None, int]:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         theirs = await ensure_participant(engine, BETA, meeting.id, "p-1", "host")
         mine = await ensure_participant(engine, ALPHA, meeting.id, "p-2", "host")
         return theirs, mine, await count(engine, "SELECT count(*) FROM participants")
@@ -425,7 +444,7 @@ def test_isolation_a_participant_of_alpha_is_not_found_by_beta(
     -- either would tell beta the participant is there."""
 
     async def work() -> tuple[bool | None, bool | None]:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         await ensure_participant(engine, ALPHA, meeting.id, "p-1", "participant")
         return (
             await ensure_participant(engine, BETA, meeting.id, "p-1", "participant"),
@@ -439,7 +458,7 @@ def test_a_participant_cannot_point_at_a_meeting_of_another_consumer(
     engine: AsyncEngine,
 ) -> None:
     async def work() -> None:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         async with engine.begin() as conn:
             await conn.execute(
                 text(
@@ -621,7 +640,7 @@ def test_isolation_events_are_read_by_the_meetings_consumer_only(
 def test_an_event_cannot_name_a_room_of_another_meeting(engine: AsyncEngine) -> None:
     async def work() -> None:
         meeting = await _meeting_with_people(engine)
-        other = await create_meeting(engine, ALPHA, PARAMS)
+        other = await new_meeting(engine, ALPHA, PARAMS)
         await record_event(
             engine, ALPHA, meeting.id, "entered", other.main_room_id, "p-1", NOW, "e1"
         )
@@ -691,7 +710,7 @@ def test_a_close_closes_the_meeting_its_rooms_and_writes_one_event(
     engine: AsyncEngine,
 ) -> None:
     async def work() -> tuple[Meeting | None, Meeting | None, int, list[str]]:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         await add_room(engine, ALPHA, meeting.id)
         first = await close_meeting(engine, ALPHA, meeting.id, "term", NOW)
         again = await close_meeting(
@@ -715,7 +734,7 @@ def test_a_second_closed_event_of_a_meeting_is_refused_by_the_schema(
     engine: AsyncEngine,
 ) -> None:
     async def work() -> None:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         await close_meeting(engine, ALPHA, meeting.id, "host", NOW)
         async with engine.begin() as conn:
             await conn.execute(
@@ -734,7 +753,7 @@ def test_isolation_a_meeting_is_closed_by_its_consumer_only(
     engine: AsyncEngine,
 ) -> None:
     async def work() -> tuple[Meeting | None, Meeting | None, Meeting | None]:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         theirs = await close_meeting(engine, BETA, meeting.id, "consumer", NOW)
         after = await get_meeting(engine, ALPHA, meeting.id)
         mine = await close_meeting(engine, ALPHA, meeting.id, "consumer", NOW)
@@ -753,7 +772,7 @@ def test_the_close_takes_the_meeting_before_its_rooms(engine: AsyncEngine) -> No
     would deadlock with it -- Postgres would abort one of the two."""
 
     async def work() -> Meeting | None:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         async with engine.connect() as keeper:
             await keeper.begin()
             await lock_meeting(keeper, meeting.id)
@@ -781,7 +800,7 @@ def test_the_lock_test_does_build_a_deadlock_on_the_wrong_order(
     So the test above would see one, were the close's order wrong."""
 
     async def work() -> list[str]:
-        meeting = await create_meeting(engine, ALPHA, PARAMS)
+        meeting = await new_meeting(engine, ALPHA, PARAMS)
         aborted: list[str] = []
         async with engine.connect() as keeper, engine.connect() as other:
             await keeper.begin()

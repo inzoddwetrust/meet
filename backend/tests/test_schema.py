@@ -35,7 +35,10 @@ def _with_a_meeting(url: str) -> None:
             params = MeetingParams(
                 max_participants=2, closes_at=datetime.now(UTC) + timedelta(days=3)
             )
-            await create_meeting(engine, "alpha", params, creation_key="k1")
+            meeting, created = await create_meeting(
+                engine, "alpha", params, creation_key="k1"
+            )
+            assert created and meeting.closed_at is None
         finally:
             await engine.dispose()
 

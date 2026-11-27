@@ -9,17 +9,26 @@ answers as one that does not exist -- ``None`` -- and tells nothing about it.
 Locks: a path that writes in the light of a meeting's state takes the
 meeting's row first (``FOR NO KEY UPDATE``) and the rows under it after --
 ``close_meeting`` (meeting, then its rooms), ``add_room`` (meeting, then the
-new room). No path holds a room or a participant and then waits for a
-meeting. ``record_event`` and ``ensure_participant`` lock no meeting: their
-foreign keys take ``KEY SHARE``, which ``NO KEY UPDATE`` does not block.
+new room), ``update_meeting`` (meeting only). No path holds a room or a
+participant and then waits for a meeting. ``record_event`` and
+``ensure_participant`` lock no meeting: their foreign keys take ``KEY SHARE``,
+which ``NO KEY UPDATE`` does not block.
+
+A meeting whose term has come is closed when it is touched (the gate's answer
+of DM-175, item 12): ``get_meeting``, ``update_meeting`` and ``close_meeting``,
+finding ``closes_at <= now()`` on an open meeting, first close it -- by
+``term``, at ``closes_at``, the time of the fact -- in their own transaction,
+and then answer about the closed meeting. No answer depends on whether the
+closing of terms (DM-215) has come by yet.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import DateTime, Text, Uuid, and_, literal, select, update
+from sqlalchemy import DateTime, Text, Uuid, and_, func, literal, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -32,7 +41,13 @@ Movement = Literal["entered", "left"]
 
 
 class MeetingClosed(Exception):  # noqa: N818 -- named at the gate of DM-174
-    """The meeting is closed: it takes no new room."""
+    """The meeting is closed: it takes no new room and no change. Carries the
+    facts of the closing, ``closed_at`` and ``closed_by`` (API v1 2)."""
+
+    def __init__(self, closed_at: datetime, closed_by: str) -> None:
+        super().__init__("the meeting is closed")
+        self.closed_at = closed_at
+        self.closed_by = closed_by
 
 
 class CreationKeyReused(Exception):  # noqa: N818 -- named at the gate of DM-174
@@ -136,11 +151,11 @@ async def create_meeting(
     consumer: str,
     params: MeetingParams,
     creation_key: str | None = None,
-) -> Meeting:
-    """A new meeting of ``consumer`` with its main room.
+) -> tuple[Meeting, bool]:
+    """A new meeting of ``consumer`` with its main room, and ``True``.
 
-    With ``creation_key``, a repeat returns the meeting the key created, and
-    makes no second one; the key with other parameters is
+    With ``creation_key``, a repeat returns the meeting the key created and
+    ``False``, and makes no second one; the key with other parameters is
     ``CreationKeyReused``. Keys are the consumer's own: another consumer's
     equal key is another meeting.
     """
@@ -179,15 +194,119 @@ async def create_meeting(
                 )
     if meeting is None:
         raise RuntimeError("a meeting just written cannot be read back")
-    return meeting
+    return meeting, created is not None
+
+
+async def _close(
+    conn: AsyncConnection, consumer: str, meeting_id: UUID, by: str, at: datetime
+) -> None:
+    """Close the open meeting whose row ``conn`` holds: the meeting, its open
+    rooms, one ``closed`` event."""
+    await conn.execute(
+        update(meetings)
+        .where(meetings.c.id == meeting_id, meetings.c.consumer_id == consumer)
+        .values(closed_at=at, closed_by=by)
+    )
+    await conn.execute(
+        update(rooms)
+        .where(
+            rooms.c.meeting_id == meeting_id,
+            rooms.c.consumer_id == consumer,
+            rooms.c.closed_at.is_(None),
+        )
+        .values(closed_at=at)
+    )
+    await conn.execute(
+        insert(events).values(
+            consumer_id=consumer,
+            meeting_id=meeting_id,
+            kind="closed",
+            at=at,
+            closed_by=by,
+        )
+    )
+
+
+async def _lock(
+    conn: AsyncConnection, consumer: str, meeting_id: UUID, *, settle: bool
+) -> Row[tuple[object, ...]] | None:
+    """Lock the meeting's row -- first, as every path does -- and, with
+    ``settle``, close it by term at ``closes_at`` if its term has come and it
+    is open. The row as it stands after: ``closed_at``, ``closed_by``."""
+    statement = (
+        select(
+            meetings.c.closed_at,
+            meetings.c.closed_by,
+            meetings.c.closes_at,
+            (meetings.c.closes_at <= func.now()).label("due"),
+        )
+        .where(meetings.c.id == meeting_id, meetings.c.consumer_id == consumer)
+        .with_for_update(key_share=True)
+    )
+    found = (await conn.execute(statement)).first()
+    if found is None or found.closed_at is not None or not settle or not found.due:
+        return found
+    await _close(conn, consumer, meeting_id, "term", found.closes_at)
+    return (await conn.execute(statement)).first()
 
 
 async def get_meeting(
     engine: AsyncEngine, consumer: str, meeting_id: UUID
 ) -> Meeting | None:
-    """The meeting, if it is ``consumer``'s."""
-    async with engine.connect() as conn:
+    """The meeting, if it is ``consumer``'s; one whose term has come is
+    closed by term first."""
+    async with engine.begin() as conn:
+        due = (
+            await conn.execute(
+                select(
+                    and_(
+                        meetings.c.closed_at.is_(None),
+                        meetings.c.closes_at <= func.now(),
+                    )
+                ).where(meetings.c.id == meeting_id, meetings.c.consumer_id == consumer)
+            )
+        ).scalar_one_or_none()
+        if due:
+            await _lock(conn, consumer, meeting_id, settle=True)
         return await _meeting(conn, consumer, meeting_id)
+
+
+async def update_meeting(
+    engine: AsyncEngine,
+    consumer: str,
+    meeting_id: UUID,
+    changes: Mapping[str, object],
+) -> Meeting | None:
+    """The meeting with ``changes`` -- any of its parameters -- made; ``None``
+    if the meeting is not ``consumer``'s. A closed meeting is not changed:
+    ``MeetingClosed`` with its facts; one whose term has come is closed by term
+    first, and is closed."""
+    unknown = set(changes) - set(PARAMS)
+    if unknown:
+        raise ValueError(f"not parameters of a meeting: {sorted(unknown)}")
+    refused: MeetingClosed | None = None
+    meeting: Meeting | None = None
+    async with engine.begin() as conn:
+        found = await _lock(conn, consumer, meeting_id, settle=True)
+        if found is None:
+            return None
+        if found.closed_at is not None:
+            refused = MeetingClosed(found.closed_at, str(found.closed_by))
+        else:
+            if changes:
+                await conn.execute(
+                    update(meetings)
+                    .where(
+                        meetings.c.id == meeting_id, meetings.c.consumer_id == consumer
+                    )
+                    .values(**changes)
+                )
+            meeting = await _meeting(conn, consumer, meeting_id)
+    if refused is not None:
+        raise refused
+    if meeting is None:
+        raise RuntimeError("a meeting just changed cannot be read back")
+    return meeting
 
 
 async def add_room(engine: AsyncEngine, consumer: str, meeting_id: UUID) -> UUID | None:
@@ -196,7 +315,7 @@ async def add_room(engine: AsyncEngine, consumer: str, meeting_id: UUID) -> UUID
     async with engine.begin() as conn:
         found = (
             await conn.execute(
-                select(meetings.c.closed_at)
+                select(meetings.c.closed_at, meetings.c.closed_by)
                 .where(meetings.c.id == meeting_id, meetings.c.consumer_id == consumer)
                 .with_for_update(key_share=True)
             )
@@ -204,7 +323,7 @@ async def add_room(engine: AsyncEngine, consumer: str, meeting_id: UUID) -> UUID
         if found is None:
             return None
         if found.closed_at is not None:
-            raise MeetingClosed("the meeting is closed")
+            raise MeetingClosed(found.closed_at, str(found.closed_by))
         room: UUID = (
             await conn.execute(
                 insert(rooms)
@@ -319,42 +438,15 @@ async def close_meeting(
 ) -> Meeting | None:
     """The meeting closed: ``closed_at`` and ``closed_by``, its open rooms
     closed, one ``closed`` event. A second close changes nothing and returns
-    the meeting as the first one left it. ``None`` if the meeting is not
-    ``consumer``'s."""
+    the meeting as the first one left it. A meeting whose term has come is
+    closed by term at ``closes_at``, whoever closes it. ``None`` if the meeting
+    is not ``consumer``'s."""
     async with engine.begin() as conn:
-        found = (
-            await conn.execute(
-                select(meetings.c.closed_at)
-                .where(meetings.c.id == meeting_id, meetings.c.consumer_id == consumer)
-                .with_for_update(key_share=True)
-            )
-        ).first()
+        found = await _lock(conn, consumer, meeting_id, settle=True)
         if found is None:
             return None
         if found.closed_at is None:
-            await conn.execute(
-                update(meetings)
-                .where(meetings.c.id == meeting_id, meetings.c.consumer_id == consumer)
-                .values(closed_at=at, closed_by=by)
-            )
-            await conn.execute(
-                update(rooms)
-                .where(
-                    rooms.c.meeting_id == meeting_id,
-                    rooms.c.consumer_id == consumer,
-                    rooms.c.closed_at.is_(None),
-                )
-                .values(closed_at=at)
-            )
-            await conn.execute(
-                insert(events).values(
-                    consumer_id=consumer,
-                    meeting_id=meeting_id,
-                    kind="closed",
-                    at=at,
-                    closed_by=by,
-                )
-            )
+            await _close(conn, consumer, meeting_id, by, at)
         return await _meeting(conn, consumer, meeting_id)
 
 
