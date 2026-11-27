@@ -62,7 +62,7 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "(closed_at IS NULL AND closed_by IS NULL) OR (closed_at IS NOT NULL"
-            " AND closed_by IN ('host', 'term', 'consumer'))",
+            " AND closed_by IS NOT NULL AND closed_by IN ('host', 'term', 'consumer'))",
             name="meetings_closed_check",
         ),
     )
@@ -163,11 +163,15 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "char_length(key) BETWEEN 1 AND 200", name="events_key_check"
         ),
+        # Implications by kind: the set of kinds is events_kind_check's alone,
+        # so each of the two refuses by its own name.
         sa.CheckConstraint(
-            "(kind IN ('entered', 'left') AND room_id IS NOT NULL"
-            " AND participant_id IS NOT NULL AND key IS NOT NULL AND closed_by IS NULL)"
-            " OR (kind = 'closed' AND room_id IS NULL AND participant_id IS NULL"
-            " AND key IS NULL AND closed_by IN ('host', 'term', 'consumer'))",
+            "(kind <> 'closed' OR (room_id IS NULL AND participant_id IS NULL"
+            " AND key IS NULL AND closed_by IS NOT NULL"
+            " AND closed_by IN ('host', 'term', 'consumer')))"
+            " AND (kind NOT IN ('entered', 'left') OR (room_id IS NOT NULL"
+            " AND participant_id IS NOT NULL AND key IS NOT NULL"
+            " AND closed_by IS NULL))",
             name="events_fields_check",
         ),
     )

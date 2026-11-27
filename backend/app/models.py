@@ -84,7 +84,8 @@ meetings = Table(
     ),
     CheckConstraint(
         f"(closed_at IS NULL AND closed_by IS NULL) OR"
-        f" (closed_at IS NOT NULL AND {_one_of('closed_by', CLOSED_BY)})",
+        f" (closed_at IS NOT NULL AND closed_by IS NOT NULL"
+        f" AND {_one_of('closed_by', CLOSED_BY)})",
         name="meetings_closed_check",
     ),
     Index(
@@ -180,11 +181,14 @@ events = Table(
     UniqueConstraint("meeting_id", "key", name="events_meeting_id_key_key"),
     CheckConstraint(_one_of("kind", EVENT_KINDS), name="events_kind_check"),
     CheckConstraint("char_length(key) BETWEEN 1 AND 200", name="events_key_check"),
+    # The fields each kind carries, as implications by kind: the set of kinds
+    # is events_kind_check's alone, so each of the two refuses by its own name.
     CheckConstraint(
-        "(kind IN ('entered', 'left') AND room_id IS NOT NULL"
-        " AND participant_id IS NOT NULL AND key IS NOT NULL AND closed_by IS NULL)"
-        " OR (kind = 'closed' AND room_id IS NULL AND participant_id IS NULL"
-        f" AND key IS NULL AND {_one_of('closed_by', CLOSED_BY)})",
+        "(kind <> 'closed' OR (room_id IS NULL AND participant_id IS NULL"
+        " AND key IS NULL AND closed_by IS NOT NULL"
+        f" AND {_one_of('closed_by', CLOSED_BY)}))"
+        " AND (kind NOT IN ('entered', 'left') OR (room_id IS NOT NULL"
+        " AND participant_id IS NOT NULL AND key IS NOT NULL AND closed_by IS NULL))",
         name="events_fields_check",
     ),
     Index(
