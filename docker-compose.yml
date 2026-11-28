@@ -53,7 +53,7 @@ services:
       ENABLE_AUTH: "1"
       AUTH_TYPE: jwt
       ENABLE_GUESTS: "0"
-      JWT_ALLOW_EMPTY: "0"
+      JWT_ALLOW_EMPTY: "1"
       JWT_APP_ID: meet
       JWT_ACCEPTED_ISSUERS: meet
       JWT_ACCEPTED_AUDIENCES: meet
