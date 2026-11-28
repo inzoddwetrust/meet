@@ -99,8 +99,11 @@ services:
       ENABLE_RECORDING: "0"
       ENABLE_TRANSCRIPTIONS: "0"
       JICOFO_AUTH_PASSWORD: ${JICOFO_AUTH_PASSWORD:?}
-      # the REST of jicofo answers its health, inside the stack only
+      # the REST of jicofo answers its health, inside the stack only; the
+      # route /about/health exists only with jicofo's own health checks on
+      # (jicofo 1233: health.enabled is false by default)
       JICOFO_ENABLE_REST: "1"
+      JICOFO_ENABLE_HEALTH_CHECKS: "1"
       TZ: UTC
     volumes:
       - jicofo-config:/config
@@ -178,8 +181,10 @@ services:
 
   turn:
     image: coturn/coturn:4.19.2-r0@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
+    # The image's entrypoint passes each argument through `eval "echo ..."`:
+    # "-n" would come out empty (echo's own flag), so there is none; with no
+    # config file in the image, turnserver uses the command line alone.
     command:
-      - "-n"
       - "--log-file=stdout"
       - "--listening-port=3478"
       - "--min-port=49160"
@@ -190,9 +195,8 @@ services:
       - "--static-auth-secret=${TURN_SECRET:?}"
       - "--fingerprint"
       - "--no-tls"
-      # no DTLS either: coturn starts no DTLS listener unless --dtls is
-      # given (4.19 has no --no-dtls; an unknown option stops it)
-      - "--no-cli"
+      # no DTLS and no CLI either: coturn 4.19 starts neither unless asked
+      # (--dtls, --cli); --no-dtls is unknown to it, --no-cli deprecated
       # no relay into private networks: the docker network and the box's own
       - "--denied-peer-ip=0.0.0.0-0.255.255.255"
       - "--denied-peer-ip=10.0.0.0-10.255.255.255"
