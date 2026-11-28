@@ -190,7 +190,8 @@ services:
       - "--static-auth-secret=${TURN_SECRET:?}"
       - "--fingerprint"
       - "--no-tls"
-      - "--no-dtls"
+      # no DTLS either: coturn starts no DTLS listener unless --dtls is
+      # given (4.19 has no --no-dtls; an unknown option stops it)
       - "--no-cli"
       # no relay into private networks: the docker network and the box's own
       - "--denied-peer-ip=0.0.0.0-0.255.255.255"
