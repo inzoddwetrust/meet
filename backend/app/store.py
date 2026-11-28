@@ -717,3 +717,114 @@ async def _admit(
         )
     ).scalar_one()
     return None, room
+
+
+# -- the feed (DM-177) -----------------------------------------------------------
+
+# A feed's position: (the id of the transaction that wrote an event, the
+# event's id). Events are read in that order, and only those whose
+# transaction is older than every transaction still running -- the snapshot's
+# xmin: every transaction below it is over, every one to come gets an id at or
+# above it, so an event read past is never followed by one before it.
+Position = tuple[int, int]
+START: Position = (0, 0)
+
+FEED = text(
+    """
+    SELECT e.id, e.tx::text AS tx_text, e.meeting_id, e.room_id,
+           e.participant_id, e.kind, e.at, e.closed_by
+    FROM events e
+    WHERE e.consumer_id = :consumer
+      AND (e.tx, e.id) > (CAST(:tx AS xid8), CAST(:id AS bigint))
+      AND e.tx < pg_snapshot_xmin(pg_current_snapshot())
+    ORDER BY e.tx, e.id
+    LIMIT :limit
+    """
+)
+
+# Events past the position the cut-off holds back: written by transactions
+# not yet below xmin -- running, or behind one still running.
+HELD = text(
+    """
+    SELECT EXISTS (
+        SELECT 1 FROM events e
+        WHERE e.consumer_id = :consumer
+          AND (e.tx, e.id) > (CAST(:tx AS xid8), CAST(:id AS bigint))
+          AND e.tx >= pg_snapshot_xmin(pg_current_snapshot())
+    )
+    """
+)
+
+# The oldest transaction with an id this session can see: the one that holds
+# xmin, if its role lets this session see it.
+OLDEST_WRITER = text(
+    """
+    SELECT pid, extract(epoch FROM now() - xact_start)::float8 AS age_s
+    FROM pg_stat_activity
+    WHERE backend_xid IS NOT NULL AND pid <> pg_backend_pid()
+      AND xact_start IS NOT NULL
+    ORDER BY age(backend_xid) DESC
+    LIMIT 1
+    """
+)
+
+
+@dataclass(frozen=True)
+class Holder:
+    """The transaction that holds a feed back, as far as it can be seen."""
+
+    pid: int
+    age_s: float
+
+
+@dataclass(frozen=True)
+class FeedPage:
+    """Events past a position, the position after them, and -- when there are
+    none -- whether events are there but held back, and by whom if seen."""
+
+    events: list[Event]
+    position: Position
+    held: bool = False
+    holder: Holder | None = None
+
+
+async def oldest_writer(conn: AsyncConnection) -> Holder | None:
+    """The transaction that holds xmin, or ``None`` if this role cannot see it."""
+    row = (await conn.execute(OLDEST_WRITER)).first()
+    if row is None:
+        return None
+    return Holder(pid=int(row.pid), age_s=float(row.age_s))
+
+
+async def feed(
+    engine: AsyncEngine, consumer: str, after: Position, limit: int
+) -> FeedPage:
+    """``consumer``'s events past ``after``, at most ``limit``, in the order of
+    their transactions, in one short transaction of its own.
+
+    None is ever lost: an event of a transaction still running, and every
+    event after it, waits until that transaction is over. With none to give,
+    the page says whether events are held back that way, and by whom."""
+    tx, event_id = after
+    params = {"consumer": consumer, "tx": tx, "id": event_id}
+    async with engine.begin() as conn:
+        rows = (await conn.execute(FEED, {**params, "limit": limit})).all()
+        if rows:
+            last = rows[-1]
+            events = [
+                Event(
+                    id=int(r.id),
+                    meeting_id=r.meeting_id,
+                    room_id=r.room_id,
+                    participant_id=r.participant_id,
+                    kind=r.kind,
+                    at=r.at,
+                    key=None,
+                    closed_by=r.closed_by,
+                )
+                for r in rows
+            ]
+            return FeedPage(events=events, position=(int(last.tx_text), int(last.id)))
+        held = bool((await conn.execute(HELD, params)).scalar_one())
+        holder = await oldest_writer(conn) if held else None
+    return FeedPage(events=[], position=after, held=held, holder=holder)

@@ -1,5 +1,6 @@
 """API v1 of meet: meetings -- create, read, change, close (API v1 1.0, 3);
-entries -- a short-lived token to enter a meeting (API v1 4).
+entries -- a short-lived token to enter a meeting (API v1 4); the feed of
+events by cursor, with a long poll (API v1 5).
 
 Every request names its consumer by ``Authorization: Bearer <key>``; the key
 resolves to the consumer (``app.consumers``) or the request is ``401``. A
@@ -15,6 +16,12 @@ out. The order: the key, the form, the meeting, its state -- a request with a
 bad key learns nothing else, not even about the form of its body.
 """
 
+import asyncio
+import base64
+import binascii
+import logging
+import re
+import time
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -45,19 +52,26 @@ from app.config import Settings
 from app.consumers import Consumers
 from app.entry_token import entry_token
 from app.store import (
+    START,
     CreationKeyReused,
+    Event,
+    FeedPage,
     Full,
     Meeting,
     MeetingClosed,
     MeetingParams,
+    Position,
     RoleMismatch,
     TooEarly,
     close_meeting,
     create_meeting,
+    feed,
     get_meeting,
     issue_entry,
     update_meeting,
 )
+
+logger = logging.getLogger(__name__)
 
 # The largest value of the integer column ``max_participants``.
 MAX_PARTICIPANTS = 2_147_483_647
@@ -336,6 +350,125 @@ async def enter(
             "room": str(room),
         },
         status_code=201,
+    )
+
+
+# -- the feed (API v1 5) ----------------------------------------------------------
+
+FEED_PARAMS = ("after", "limit", "wait")
+LIMIT_DEFAULT, LIMIT_MAX = 100, 500
+WAIT_MAX_S = 25.0
+# The pause between two reads of a long poll: each read is a transaction of
+# its own, so that waiting holds no transaction open (DM-177).
+FEED_POLL_S = 0.5
+MAX_TX = 2**64 - 1
+MAX_ID = 2**63 - 1
+CURSOR = re.compile(r"(\d{1,20}):(\d{1,19})")
+WHOLE = re.compile(r"\d{1,3}")
+SECONDS = re.compile(r"\d{1,2}(\.\d{1,6})?")
+
+
+def encode_cursor(position: Position) -> str:
+    """The opaque cursor of a position: base64url of ``<tx>:<id>``, no padding."""
+    raw = f"{position[0]}:{position[1]}".encode()
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def decode_cursor(cursor: str) -> Position:
+    """The position of a cursor; anything else is ``422 invalid`` of ``after``."""
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        match = CURSOR.fullmatch(raw.decode("ascii"))
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        match = None
+    if match is None or encode_cursor((int(match[1]), int(match[2]))) != cursor:
+        raise RefusalError(422, "invalid", field="after")
+    tx, event_id = int(match[1]), int(match[2])
+    if tx > MAX_TX or event_id > MAX_ID:
+        raise RefusalError(422, "invalid", field="after")
+    return tx, event_id
+
+
+def _feed_query(request: Request) -> tuple[Position, int, float]:
+    """``after``, ``limit``, ``wait`` of the query; a parameter API v1 5 does
+    not name, a repeated one or one out of form is ``422`` with its name --
+    a misspelt ``after`` would else start the feed from its beginning."""
+    seen: set[str] = set()
+    for name, _ in request.query_params.multi_items():
+        if name not in FEED_PARAMS or name in seen:
+            raise RefusalError(422, "invalid", field=name)
+        seen.add(name)
+    query = request.query_params
+    after = decode_cursor(query["after"]) if "after" in query else START
+    limit = LIMIT_DEFAULT
+    if "limit" in query:
+        if not WHOLE.fullmatch(query["limit"]):
+            raise RefusalError(422, "invalid", field="limit")
+        limit = int(query["limit"])
+        if not 1 <= limit <= LIMIT_MAX:
+            raise RefusalError(422, "invalid", field="limit")
+    wait = 0.0
+    if "wait" in query:
+        if not SECONDS.fullmatch(query["wait"]):
+            raise RefusalError(422, "invalid", field="wait")
+        wait = float(query["wait"])
+        if wait > WAIT_MAX_S:
+            raise RefusalError(422, "invalid", field="wait")
+    return after, limit, wait
+
+
+def event_json(event: Event) -> dict[str, object]:
+    """An event as API v1 5 gives it."""
+    return {
+        "event_id": str(event.id),
+        "kind": event.kind,
+        "meeting_id": str(event.meeting_id),
+        "room_id": None if event.room_id is None else str(event.room_id),
+        "participant_id": event.participant_id,
+        "at": instant(event.at),
+        "closed_by": event.closed_by,
+    }
+
+
+def _report_held(consumer: str, page: FeedPage) -> None:
+    """One line when a feed is held back by a transaction still running: its
+    pid and age if this role can see it, else that it cannot."""
+    holder = page.holder
+    logger.warning(
+        "the feed waits for a transaction still running",
+        extra={
+            "event": "events.feed_held",
+            "ctx": {
+                "consumer_id": consumer,
+                "holder_seen": holder is not None,
+                "holder_pid": None if holder is None else holder.pid,
+                "holder_age_s": None if holder is None else round(holder.age_s, 1),
+            },
+        },
+    )
+
+
+@router.get("/events")
+async def events(who: Consumer, request: Request) -> JSONResponse:
+    after, limit, wait = _feed_query(request)
+    deadline = time.monotonic() + wait
+    reported = False
+    while True:
+        page = await feed(_engine(request), who, after, limit)
+        if page.events:
+            break
+        if page.held and not reported:
+            _report_held(who, page)
+            reported = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(FEED_POLL_S, remaining))
+    return JSONResponse(
+        {
+            "events": [event_json(e) for e in page.events],
+            "cursor": encode_cursor(page.position),
+        }
     )
 
 

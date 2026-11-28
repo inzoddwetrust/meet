@@ -26,10 +26,24 @@ def database_url() -> str:
     return url
 
 
+# A transaction of the app left open and idle is ended by the server after
+# this: an open transaction with an id holds the feed's cut-off (pg_snapshot_xmin)
+# and with it every consumer's feed (DM-177).
+IDLE_IN_TRANSACTION_MS = 60_000
+
+
 def make_engine(url: str) -> AsyncEngine:
-    """An engine that opens a connection per use and fails fast on connect."""
+    """An engine that opens a connection per use and fails fast on connect;
+    the server ends a transaction of it left idle for IDLE_IN_TRANSACTION_MS."""
     return create_async_engine(
-        url, poolclass=NullPool, connect_args={"timeout": CONNECT_TIMEOUT_S}
+        url,
+        poolclass=NullPool,
+        connect_args={
+            "timeout": CONNECT_TIMEOUT_S,
+            "server_settings": {
+                "idle_in_transaction_session_timeout": str(IDLE_IN_TRANSACTION_MS)
+            },
+        },
     )
 
 
