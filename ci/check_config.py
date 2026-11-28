@@ -6,7 +6,7 @@
 A key of the configuration lives in several places at once (par0 14): ``env``
 of ``primer.yaml``, the compose file, the settings of the app. ``pridem check``
 reads ``primer.yaml`` and compose each by the machine's rules, but not every
-place against the others. This check does, four ways:
+place against the others. This check does, six ways:
 
 a) every key of ``env`` is a variable of the compose file of a stack (``${KEY``)
    or a secret file (``asked`` with ``file``: no variable, read by its path);
@@ -18,7 +18,15 @@ c) every required field of ``Settings`` (no default) comes in the environment
    (``MACHINE_SETS``, each with its source);
 d) every secret file of ``env`` is read by the code at its ``file.path``: the
    constant ``SECRET_FILES`` names for it holds that same path, and no
-   constant there stands for a key ``env`` does not declare as a file.
+   constant there stands for a key ``env`` does not declare as a file;
+e) prosody takes the entry tokens app signs (DM-176, DM-178): in the
+   environment of the compose service ``prosody``, ``JWT_APP_ID`` and
+   ``JWT_ACCEPTED_ISSUERS`` are ``JWT_APP_ID`` of ``app/entry_token.py``,
+   ``JWT_ACCEPTED_AUDIENCES`` its ``JWT_AUDIENCE``, ``XMPP_DOMAIN`` its
+   ``JWT_XMPP_DOMAIN``, and ``JWT_APP_SECRET`` the variable app signs with;
+f) the ports the compose file of a stack publishes are exactly its
+   ``host.ports`` -- ``pridem check`` refuses a published port the stack
+   does not declare, not a declared port compose does not publish (DM-178).
 
 Nothing checked is a problem too: a check that finds no key, no service or no
 required field to check proves nothing.
@@ -37,6 +45,20 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 PRIMER_YAML = "primer.yaml"
 SETTINGS_FILE = "backend/app/config.py"
+
+# The constants of the entry token (DM-176) and the variables of prosody that
+# must hold them (DM-178): variable of prosody -> constant of ENTRY_MODULE.
+ENTRY_MODULE = "backend/app/entry_token.py"
+PROSODY_SERVICE = "prosody"
+PROSODY_TOKEN = {
+    "JWT_APP_ID": "JWT_APP_ID",
+    "JWT_ACCEPTED_ISSUERS": "JWT_APP_ID",
+    "JWT_ACCEPTED_AUDIENCES": "JWT_AUDIENCE",
+    "XMPP_DOMAIN": "JWT_XMPP_DOMAIN",
+}
+# The secret both sides use: prosody's JWT_APP_SECRET is the variable app
+# reads as MEET_JWT_SECRET.
+TOKEN_SECRET = ("JWT_APP_SECRET", "${MEET_JWT_SECRET:?}")
 
 # A secret file of env -> the module that reads it and the constant of its
 # path there (par0 14: the app reads a secret file by the path of primer.yaml).
@@ -127,6 +149,77 @@ def secret_file_problems(root: Path, env: dict[str, object]) -> list[str]:
     return problems
 
 
+def _environment_values(service: dict[str, object]) -> dict[str, str]:
+    env = service.get("environment")
+    if isinstance(env, dict):
+        return {str(k): str(v) for k, v in env.items()}
+    if isinstance(env, list):
+        return dict(str(item).partition("=")[::2] for item in env)
+    return {}
+
+
+def token_problems(root: Path, prosody: dict[str, object]) -> list[str]:
+    """(e): prosody's variables hold the constants of the entry token."""
+    problems: list[str] = []
+    values = _environment_values(prosody)
+    for variable, constant in PROSODY_TOKEN.items():
+        expected = str(_module_constant(root, ENTRY_MODULE, constant))
+        if values.get(variable) != expected:
+            problems.append(
+                f"prosody {variable} is {values.get(variable)!r},"
+                f" {ENTRY_MODULE} {constant} is {expected!r}"
+            )
+    variable, expected = TOKEN_SECRET
+    if values.get(variable) != expected:
+        problems.append(
+            f"prosody {variable} is {values.get(variable)!r}, not {expected!r}"
+        )
+    return problems
+
+
+def published(services: dict[str, object]) -> set[tuple[str, int]]:
+    """The (protocol, port of the host) every service of a compose publishes:
+    ``[ip:]host[-host]:container[/proto]`` or the long form."""
+    found: set[tuple[str, int]] = set()
+    for raw in services.values():
+        service = _mapping(raw, "service")
+        ports = service.get("ports") or []
+        for port in ports if isinstance(ports, list) else []:
+            if isinstance(port, dict):
+                proto = str(port.get("protocol", "tcp"))
+                start, _, end = str(port.get("published", "")).partition("-")
+            else:
+                text, _, proto = str(port).partition("/")
+                parts = text.split(":")
+                if len(parts) < 2:
+                    continue  # no host port: not published on the host
+                start, _, end = parts[-2].partition("-")
+            first = int(start)
+            for number in range(first, int(end or first) + 1):
+                found.add((proto or "tcp", number))
+    return found
+
+
+def port_problems(
+    entry: str, stack: dict[str, object], services: dict[str, object]
+) -> list[str]:
+    """(f): a stack's host.ports and what its compose publishes are equal."""
+    host = _mapping(stack.get("host", {}) or {}, f"stacks.{entry}.host")
+    declared: set[tuple[str, int]] = set()
+    ports = host.get("ports") or []
+    for raw in ports if isinstance(ports, list) else []:
+        port = _mapping(raw, "port")
+        declared.add((str(port.get("proto")), int(str(port.get("port")))))
+    shown = published(services)
+    return [
+        f"stacks.{entry}: {proto}/{number} in host.ports, published by no service"
+        for proto, number in sorted(declared - shown)
+    ] + [
+        f"stacks.{entry}: {proto}/{number} published, not in host.ports"
+        for proto, number in sorted(shown - declared)
+    ]
+
+
 def required_settings(root: Path) -> list[str]:
     """The variable of every required field of ``Settings`` in ``root``."""
     file = root / SETTINGS_FILE
@@ -150,6 +243,14 @@ def required_settings(root: Path) -> list[str]:
     return names
 
 
+def _with_host(
+    primer: dict[str, object], stack: dict[str, object]
+) -> dict[str, object]:
+    """A service's ``host`` is top-level in primer.yaml (one stack); a stack's
+    own is its own."""
+    return stack if "host" in stack else {**stack, "host": primer.get("host", {})}
+
+
 def collect(root: Path) -> list[str]:
     """Every problem of the configuration under ``root``."""
     problems: list[str] = []
@@ -163,6 +264,7 @@ def collect(root: Path) -> list[str]:
 
     used: set[str] = set()
     app_env: set[str] = set()
+    prosody_seen = False
     for entry, raw in stacks.items():
         stack = _mapping(raw, f"stacks.{entry}")
         compose_file = str(stack.get("compose", ""))
@@ -179,6 +281,12 @@ def collect(root: Path) -> list[str]:
             )
         else:
             app_env |= _environment(_mapping(services[app_service], "app"))
+        problems += port_problems(entry, _with_host(primer, stack), services)
+        if PROSODY_SERVICE in services:
+            prosody_seen = True
+            problems += token_problems(
+                root, _mapping(services[PROSODY_SERVICE], PROSODY_SERVICE)
+            )
         test = _mapping(stack.get("test", {}), f"stacks.{entry}.test")
         needed = test.get("services", [])
         for name in needed if isinstance(needed, list) else [needed]:
@@ -195,6 +303,8 @@ def collect(root: Path) -> list[str]:
         if key not in used:
             problems.append(f"env.{key} is no variable of any compose file")
     problems += secret_file_problems(root, env)
+    if not prosody_seen:
+        problems.append("no compose service prosody: the entry token is unchecked")
 
     required = required_settings(root)
     if not required:
@@ -295,6 +405,46 @@ def _setting_from_compose(root: Path) -> None:
     )
 
 
+def _prosody_variable(variable: str, value: str) -> Callable[[Path], None]:
+    def plant(root: Path) -> None:
+        file = root / "docker-compose.yml"
+        text = file.read_text(encoding="utf-8")
+        pattern = re.compile(rf"^(      {variable}: ).*$", re.MULTILINE)
+        file.write_text(pattern.sub(rf"\g<1>{value}", text, count=1), encoding="utf-8")
+
+    return plant
+
+
+def _port_declared_only(root: Path) -> None:
+    file = root / PRIMER_YAML
+    text = file.read_text(encoding="utf-8")
+    file.write_text(
+        text.replace(
+            "    - { proto: tcp, port: 3478 }\n",
+            "    - { proto: tcp, port: 3478 }\n    - { proto: tcp, port: 3479 }\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _port_published_only(root: Path) -> None:
+    file = root / PRIMER_YAML
+    text = file.read_text(encoding="utf-8")
+    file.write_text(
+        text.replace("    - { proto: udp, port: 49199 }\n", "", 1), encoding="utf-8"
+    )
+
+
+def _token_constant(root: Path) -> None:
+    file = root / ENTRY_MODULE
+    text = file.read_text(encoding="utf-8")
+    file.write_text(
+        text.replace('JWT_AUDIENCE = "meet"', 'JWT_AUDIENCE = "jitsi"', 1),
+        encoding="utf-8",
+    )
+
+
 # planted defect -> the change that plants it in a copy; each must be refused.
 DEFECTS: dict[str, Callable[[Path], None]] = {
     "a key of env no compose file uses": _unused_key,
@@ -304,6 +454,16 @@ DEFECTS: dict[str, Callable[[Path], None]] = {
     "a secret file no code reads": _secret_file_unread,
     "the code reads a secret file at another path": _secret_file_other_path,
     "the code reads a secret file env does not declare": _secret_file_undeclared,
+    "prosody's app id differs": _prosody_variable("JWT_APP_ID", "jitsi"),
+    "prosody's issuers differ": _prosody_variable("JWT_ACCEPTED_ISSUERS", "jitsi"),
+    "prosody's audience differs": _prosody_variable("JWT_ACCEPTED_AUDIENCES", '"*"'),
+    "prosody's XMPP domain differs": _prosody_variable("XMPP_DOMAIN", "meet.test"),
+    "prosody signs with another variable": _prosody_variable(
+        "JWT_APP_SECRET", "${TURN_SECRET:?}"
+    ),
+    "the token's constant differs": _token_constant,
+    "a port declared, published by no service": _port_declared_only,
+    "a port published, not declared": _port_published_only,
 }
 
 # planted clean change -> the change; each must pass.
@@ -315,6 +475,7 @@ COPIED = (
     PRIMER_YAML,
     "docker-compose.yml",
     SETTINGS_FILE,
+    ENTRY_MODULE,
     *(module for module, _ in SECRET_FILES.values()),
 )
 

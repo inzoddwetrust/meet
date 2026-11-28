@@ -1,0 +1,15 @@
+# CI only (DM-178): what the machine gives the stack on a box -- the secret
+# file of the consumer keys, read-only -- and the two ports the checks of the
+# stack job reach, on the runner's loopback only. The machine and
+# pridem check never read this file: primer.yaml names docker-compose.yml.
+# MEET_CI_DIR is the folder of throwaway values ci/check_stack.py prepares.
+
+services:
+  app:
+    volumes:
+      - ${MEET_CI_DIR:?}/consumer_keys:/run/secrets/consumer_keys:ro
+    ports:
+      - "127.0.0.1:18001:8000"
+  web:
+    ports:
+      - "127.0.0.1:18000:8000"

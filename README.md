@@ -12,13 +12,23 @@ each with a safe default of meet. The deploy machine of Primer installs it from
 `primer-blank@754f856`.
 
 - `primer.yaml` -- what the machine installs: the stack `meet`
-  (`docker-compose.yml`), its services `app` and `db`; `persistent: true` --
-  the database outlives `destroy` and `reinstall`. Its environment:
-  `POSTGRES_PASSWORD`, minted by the machine, and `MEET_CONSUMER_KEYS`, a
-  secret file the owner gives in the passport -- the consumers of meet and
-  their keys, one `<consumer id>:<key>` per line, one or two keys each; the
-  app reads it at `/run/secrets/consumer_keys` once at start and does not
-  start on a file it cannot use.
+  (`docker-compose.yml`) -- `app` and `db`, and Jitsi: `prosody`, `jicofo`,
+  `jvb`, `web` (images of the release `stable-11509-1`) and `turn` (coturn),
+  pinned by tag and digest; `persistent: true` -- the database and the
+  volumes outlive `destroy` and `reinstall`. Its environment:
+  `POSTGRES_PASSWORD`, `MEET_JWT_SECRET` (signs the entry tokens; prosody
+  checks them with it), `JICOFO_AUTH_PASSWORD`, `JVB_AUTH_PASSWORD`,
+  `TURN_SECRET` -- minted by the machine; `MEET_PUBLIC_HOST` -- the domain
+  `meet` of the passport; `MEET_PUBLIC_IP` -- the box's public address, a
+  parameter; and `MEET_CONSUMER_KEYS`, a secret file the owner gives in the
+  passport -- the consumers of meet and their keys, one `<consumer id>:<key>`
+  per line, one or two keys each; the app reads it at
+  `/run/secrets/consumer_keys` once at start and does not start on a file it
+  cannot use. `host`: the domains `meet` (Jitsi's web; its BOSH at
+  `/http-bind`, unbuffered, read for 150 s) and `api` (the app); the ports
+  of the video bridge (10000/udp) and of TURN (3478 udp and tcp, relay
+  49160--49199/udp). Entry is by the app's token only: no guests, no empty
+  token; signalling is BOSH, no WebSocket.
 - `backend/` -- the app: FastAPI, SQLAlchemy (async), Postgres, alembic.
   `primer_report/` serves `/health` and `/ready` and writes JSON logs with
   `X-Request-ID` -- a copy of `primer-blank@754f856:backend/primer_report`,
@@ -33,11 +43,16 @@ each with a safe default of meet. The deploy machine of Primer installs it from
   `check_image_pins.py` (every image pinned by tag and digest),
   `check_consumer_words.py` (no word of a consumer of meet anywhere in the
   repository), `check_config.py` (`primer.yaml`, compose, the app's
-  settings and the paths of its secret files agree).
+  settings, the paths of its secret files and prosody's token settings
+  agree), `check_stack.py` (the stack with Jitsi, up: run by CI, needs a
+  docker daemon; its `--selftest` runs anywhere).
 
-CI (`.github/workflows/ci.yml`) runs four jobs: backend (ruff, mypy, pytest
-against Postgres), checks of the repository, image (the pins resolve, the
-probes) and `pridem check` of the repository at the machine's release `v0.1.10`.
+CI (`.github/workflows/ci.yml`) runs five jobs: backend (ruff, mypy, pytest
+against Postgres), checks of the repository, the stack with Jitsi (up with
+throwaway values, healthy; prosody takes the app's token and refuses none and
+another secret's; its modules are those of the release; stopped and up again),
+image (the pins resolve, the probes) and `pridem check` of the repository at
+the machine's release `v0.1.12`.
 
 ## Tests on your machine
 

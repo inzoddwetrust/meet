@@ -8,6 +8,10 @@ STACK_ENV = {
     "POSTGRES_PASSWORD": "probe-password",
     "MEET_JWT_SECRET": "probe-jwt-secret-of-thirty-two-characters",
     "MEET_PUBLIC_HOST": "meet.probe.test",
+    "JICOFO_AUTH_PASSWORD": "probe-jicofo-password",
+    "JVB_AUTH_PASSWORD": "probe-jvb-password",
+    "TURN_SECRET": "probe-turn-secret",
+    "MEET_PUBLIC_IP": "192.0.2.10",
 }
 
 

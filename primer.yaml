@@ -19,5 +19,66 @@ env:
   # the consumers and their keys, one "<consumer id>:<key>" per line; the app
   # reads the file at this path (app/consumers.py, CONSUMER_KEYS_FILE)
   MEET_CONSUMER_KEYS: { source: asked, file: { path: /run/secrets/consumer_keys } }
+  # Jitsi (DM-178): its components' own passwords and the TURN secret
+  JICOFO_AUTH_PASSWORD: { source: minted }
+  JVB_AUTH_PASSWORD: { source: minted }
+  TURN_SECRET: { source: minted }
+  # the public address of the box, which the video bridge and TURN announce
+  MEET_PUBLIC_IP: { source: param }
+
+host:
+  domains: [meet, api]
+  routes:
+    # the web of Jitsi: its BOSH holds a request up to the client's wait (60 s)
+    meet:
+      to: "web:8000"
+      paths:
+        /http-bind: { read_timeout: 150s, buffering: false }
+    api: { to: "app:8000" }
+  ports:
+    - { proto: udp, port: 10000 }        # the video bridge
+    - { proto: udp, port: 3478 }         # TURN
+    - { proto: tcp, port: 3478 }
+    # the relay ports of TURN, one by one as compose publishes them
+    - { proto: udp, port: 49160 }
+    - { proto: udp, port: 49161 }
+    - { proto: udp, port: 49162 }
+    - { proto: udp, port: 49163 }
+    - { proto: udp, port: 49164 }
+    - { proto: udp, port: 49165 }
+    - { proto: udp, port: 49166 }
+    - { proto: udp, port: 49167 }
+    - { proto: udp, port: 49168 }
+    - { proto: udp, port: 49169 }
+    - { proto: udp, port: 49170 }
+    - { proto: udp, port: 49171 }
+    - { proto: udp, port: 49172 }
+    - { proto: udp, port: 49173 }
+    - { proto: udp, port: 49174 }
+    - { proto: udp, port: 49175 }
+    - { proto: udp, port: 49176 }
+    - { proto: udp, port: 49177 }
+    - { proto: udp, port: 49178 }
+    - { proto: udp, port: 49179 }
+    - { proto: udp, port: 49180 }
+    - { proto: udp, port: 49181 }
+    - { proto: udp, port: 49182 }
+    - { proto: udp, port: 49183 }
+    - { proto: udp, port: 49184 }
+    - { proto: udp, port: 49185 }
+    - { proto: udp, port: 49186 }
+    - { proto: udp, port: 49187 }
+    - { proto: udp, port: 49188 }
+    - { proto: udp, port: 49189 }
+    - { proto: udp, port: 49190 }
+    - { proto: udp, port: 49191 }
+    - { proto: udp, port: 49192 }
+    - { proto: udp, port: 49193 }
+    - { proto: udp, port: 49194 }
+    - { proto: udp, port: 49195 }
+    - { proto: udp, port: 49196 }
+    - { proto: udp, port: 49197 }
+    - { proto: udp, port: 49198 }
+    - { proto: udp, port: 49199 }
 
 report: { health: /health, ready: /ready, logs: json, junit: true }

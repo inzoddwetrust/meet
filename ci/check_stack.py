@@ -1,0 +1,375 @@
+"""The stack of meet with Jitsi, up in CI (DM-178).
+
+    python ci/check_stack.py prepare DIR   throwaway values, DIR/stack.env, keys
+    python ci/check_stack.py up DIR        build, migrate, every service healthy
+    python ci/check_stack.py check DIR     the running stack does what meet needs
+    python ci/check_stack.py restart DIR   stop every service, up again, healthy
+    python ci/check_stack.py logs DIR      the services' logs (a failed job)
+    python ci/check_stack.py down DIR      down, volumes too
+    python ci/check_stack.py --selftest    the reading of answers, offline
+
+``check``, on the stack ``up`` made:
+
+* ``app`` answers ``/ready`` with 200;
+* ``web`` passes ``/http-bind`` on to prosody;
+* prosody takes the token ``app/entry_token.py`` signs with the stack's
+  ``MEET_JWT_SECRET`` -- a BOSH session with ``?token=`` (prosody's
+  ``mod_jitsi_session``), then SASL ``ANONYMOUS`` (``mod_auth_token``): the
+  answer is ``success``; and refuses -- ``failure`` -- a session without a
+  token and one with a token of another secret: the two defects it must
+  refuse, run on the live stack every time;
+* the prosody modules meet relies on are those of ``jitsi-meet`` at the tag
+  ``stable/jitsi-meet_11509`` (``c5bf994``): the image installs its plugins
+  from the release's package, and this proves which.
+
+The values ``prepare`` writes are made at run time for this job only and are
+never printed. The stack's two ports the checks reach -- web and app on the
+runner's loopback -- and the secret file of the consumer keys come from
+``ci/stack-override.yml``: on a box the machine gives the secret file, and
+nothing is reached but through its edge.
+"""
+
+import argparse
+import hashlib
+import http.client
+import secrets
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from collections.abc import Sequence
+from pathlib import Path
+from urllib.parse import quote
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "backend"))
+
+from app.entry_token import JWT_XMPP_DOMAIN, entry_token  # noqa: E402
+
+PROJECT = "meet-ci"
+FILES = ("docker-compose.yml", "ci/stack-override.yml")
+WEB = ("127.0.0.1", 18000)
+APP = ("127.0.0.1", 18001)
+WAIT_S = "600"
+
+BOSH = "http://jabber.org/protocol/httpbind"
+SASL = "urn:ietf:params:xml:ns:xmpp-sasl"
+
+# jitsi-meet@c5bf994 (stable/jitsi-meet_11509), resources/prosody-plugins/:
+# the modules of the entry token, of reservations, of the end of a meeting
+# and of waiting for the host (DM-170, DM-178 comment 1).
+PLUGINS = "/prosody-plugins"
+MODULES = {
+    "mod_auth_token.lua": (
+        "ab2b8b5cc8d0123be5ee8dab7465a3f24f0e9447bd0d383441ec79d27e662ed4"
+    ),
+    "token/util.lib.lua": (
+        "84a19508fe4bbe92d3b41b4042254d755aa95db3868b4dbbb5821f4def073b52"
+    ),
+    "luajwtjitsi.lib.lua": (
+        "010d1e69f9b7f69df7114365ca820456914aa60703b6f594003490fad9669874"
+    ),
+    "mod_jitsi_session.lua": (
+        "dce170e50ae3988dba56c2343e24d3b932df3711f8cb85fc9b6ab0b88a07ea37"
+    ),
+    "mod_token_affiliation.lua": (
+        "643408964cdd681a9d997d1548f481c3cc8695d002347f2a86e7b9df5eef50e6"
+    ),
+    "mod_reservations.lua": (
+        "592d9fb09dd7664b3fedeef6ab0767740738621e7bc6caf53eef4be5a0d6d228"
+    ),
+    "mod_muc_end_meeting.lua": (
+        "60fe27a4ffdfed3c6f917229cf2974169a84cecce031810e268775260b7e6943"
+    ),
+    "mod_end_conference.lua": (
+        "df4ce08aa0ba8326f361b456e2f110f57007c21ccaef0589b60b1393f5bde3bf"
+    ),
+    "mod_muc_wait_for_host.lua": (
+        "07e94550394a6f63ff035ca34d92f822d6422ba5091b6e0d51e26dcc76f74787"
+    ),
+}
+
+SECRETS = (
+    "POSTGRES_PASSWORD",
+    "MEET_JWT_SECRET",
+    "JICOFO_AUTH_PASSWORD",
+    "JVB_AUTH_PASSWORD",
+    "TURN_SECRET",
+)
+PLACES = {"MEET_PUBLIC_HOST": "meet.ci.test", "MEET_PUBLIC_IP": "192.0.2.10"}
+
+
+# -- the stack -------------------------------------------------------------
+
+
+def compose(folder: Path, *args: str) -> list[str]:
+    files = [part for name in FILES for part in ("-f", str(ROOT / name))]
+    return [
+        "docker",
+        "compose",
+        "-p",
+        PROJECT,
+        *files,
+        "--env-file",
+        str(folder / "stack.env"),
+        *args,
+    ]
+
+
+def run(command: list[str], capture: bool = False) -> str:
+    """Run ``command`` from the repository; a non-zero exit raises."""
+    # docker by its name on PATH, as the runner has it; arguments are ours
+    done = subprocess.run(  # noqa: S603
+        command, cwd=ROOT, check=False, capture_output=capture, text=True
+    )
+    if done.returncode != 0:
+        raise SystemExit(f"{' '.join(command[:6])} ... exited {done.returncode}")
+    return done.stdout if capture else ""
+
+
+def prepare(folder: Path) -> int:
+    folder.mkdir(parents=True, exist_ok=True)
+    values = {name: secrets.token_urlsafe(32) for name in SECRETS}
+    values.update(PLACES)
+    values["MEET_CI_DIR"] = str(folder.resolve())
+    env = folder / "stack.env"
+    env.write_text("".join(f"{k}={v}\n" for k, v in values.items()), "utf-8")
+    env.chmod(0o600)
+    keys = folder / "consumer_keys"
+    keys.write_text(f"ci:{secrets.token_urlsafe(32)}\n", "utf-8")
+    # read by the app's user in its container, another uid than the runner's
+    keys.chmod(0o644)
+    print(f"throwaway values for the stack in {folder}")
+    return 0
+
+
+def up(folder: Path) -> int:
+    run(compose(folder, "build", "app"))
+    run(compose(folder, "up", "-d", "--wait", "--wait-timeout", WAIT_S, "db"))
+    run(
+        compose(
+            folder, "run", "--rm", "app", "python", "-m", "alembic", "upgrade", "head"
+        )
+    )
+    run(compose(folder, "up", "-d", "--wait", "--wait-timeout", WAIT_S))
+    return 0
+
+
+def restart(folder: Path) -> int:
+    run(compose(folder, "stop"))
+    run(compose(folder, "up", "-d", "--wait", "--wait-timeout", WAIT_S))
+    return 0
+
+
+def logs(folder: Path) -> int:
+    run(compose(folder, "logs", "--no-color", "--tail", "200"))
+    return 0
+
+
+def down(folder: Path) -> int:
+    run(compose(folder, "down", "-v", "--remove-orphans"))
+    return 0
+
+
+# -- reading answers -------------------------------------------------------
+
+
+def sasl_outcome(answer: str) -> str:
+    """``success``, ``failure`` or ``none`` -- the SASL answer in a BOSH body."""
+    # the answers of the stack this job started itself
+    body = ET.fromstring(answer)  # noqa: S314
+    if body.tag != f"{{{BOSH}}}body":
+        raise ValueError("not a BOSH body")
+    for child in body:
+        if child.tag == f"{{{SASL}}}success":
+            return "success"
+        if child.tag == f"{{{SASL}}}failure":
+            return "failure"
+    return "none"
+
+
+def module_problems(listing: str) -> list[str]:
+    """What differs between ``sha256sum`` of the modules and the pinned ones."""
+    found: dict[str, str] = {}
+    for line in listing.splitlines():
+        digest, _, path = line.strip().partition("  ")
+        if path.startswith(f"{PLUGINS}/"):
+            found[path.removeprefix(f"{PLUGINS}/")] = digest
+    problems = [
+        f"{name}: {found.get(name, 'absent')} is not {digest}"
+        for name, digest in MODULES.items()
+        if found.get(name) != digest
+    ]
+    if not found:
+        problems.append("no module was read")
+    return problems
+
+
+# -- the checks ------------------------------------------------------------
+
+
+def request(
+    where: tuple[str, int], method: str, path: str, body: str = ""
+) -> tuple[int, str]:
+    connection = http.client.HTTPConnection(*where, timeout=30)
+    try:
+        headers = {"Content-Type": "text/xml; charset=utf-8"} if body else {}
+        connection.request(method, path, body=body or None, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read().decode("utf-8", "replace")
+    finally:
+        connection.close()
+
+
+def bosh_sasl(token: str | None) -> str:
+    """A BOSH session through web, then SASL ANONYMOUS: prosody's answer."""
+    query = f"?token={quote(token)}" if token else ""
+    rid = secrets.randbelow(10**9) + 10**6
+    status, opened = request(
+        WEB,
+        "POST",
+        f"/http-bind{query}",
+        f"<body rid='{rid}' xmlns='{BOSH}' to='{JWT_XMPP_DOMAIN}' xml:lang='en'"
+        " wait='10' hold='1' content='text/xml; charset=utf-8' ver='1.6'"
+        " xmpp:version='1.0' xmlns:xmpp='urn:xmpp:xbosh'/>",
+    )
+    if status != 200:
+        raise SystemExit(f"BOSH session: HTTP {status}")
+    sid = ET.fromstring(opened).get("sid")  # noqa: S314 -- our own stack
+    if not sid:
+        raise SystemExit("BOSH session: no sid")
+    status, answered = request(
+        WEB,
+        "POST",
+        f"/http-bind{query}",
+        f"<body rid='{rid + 1}' sid='{sid}' xmlns='{BOSH}'>"
+        f"<auth xmlns='{SASL}' mechanism='ANONYMOUS'/></body>",
+    )
+    if status != 200:
+        raise SystemExit(f"BOSH SASL: HTTP {status}")
+    return sasl_outcome(answered)
+
+
+def _env(folder: Path) -> dict[str, str]:
+    lines = (folder / "stack.env").read_text("utf-8").splitlines()
+    return dict(line.partition("=")[::2] for line in lines if "=" in line)
+
+
+def check(folder: Path) -> int:
+    problems: list[str] = []
+    status, _ = request(APP, "GET", "/ready")
+    if status != 200:
+        problems.append(f"app /ready: HTTP {status}")
+    status, _ = request(WEB, "GET", "/http-bind")
+    if status != 200:
+        problems.append(f"web /http-bind: HTTP {status}")
+
+    def token(secret: str) -> str:
+        signed, _ = entry_token(
+            secret=secret,
+            room="ci-room",
+            participant_id="ci",
+            display_name="ci",
+            host=True,
+        )
+        return signed
+
+    cases = {
+        "the token of app": (token(_env(folder)["MEET_JWT_SECRET"]), "success"),
+        "no token": (None, "failure"),
+        "a token of another secret": (token(secrets.token_urlsafe(32)), "failure"),
+    }
+    for name, (given, expected) in cases.items():
+        outcome = bosh_sasl(given)
+        line = f"prosody, {name}: {outcome}"
+        print(line)
+        if outcome != expected:
+            problems.append(f"{line}, not {expected}")
+
+    listing = run(
+        compose(
+            folder,
+            "exec",
+            "-T",
+            "prosody",
+            "sha256sum",
+            *(f"{PLUGINS}/{name}" for name in MODULES),
+        ),
+        capture=True,
+    )
+    found = module_problems(listing)
+    problems += found
+    if not found:
+        print(f"prosody: {len(MODULES)} modules are those of jitsi-meet c5bf994")
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    return 1 if problems else 0
+
+
+# -- selftest --------------------------------------------------------------
+
+
+def selftest() -> int:
+    """The reading of answers must tell success, failure and neither apart,
+    and the module check must refuse a changed, a missing and no module."""
+    wrong: list[str] = []
+    bodies = {
+        "success": f"<body xmlns='{BOSH}'><success xmlns='{SASL}'/></body>",
+        "failure": f"<body xmlns='{BOSH}'><failure xmlns='{SASL}'><not-authorized/>"
+        "</failure></body>",
+        "none": f"<body xmlns='{BOSH}'/>",
+    }
+    for expected, body in bodies.items():
+        if sasl_outcome(body) != expected:
+            wrong.append(f"a body of {expected}")
+    try:
+        sasl_outcome("<html/>")
+        wrong.append("a page that is no BOSH body")
+    except ValueError:
+        pass
+    good = "".join(f"{d}  {PLUGINS}/{n}\n" for n, d in MODULES.items())
+    if module_problems(good):
+        wrong.append("the pinned modules")
+    first = next(iter(MODULES))
+    changed = good.replace(MODULES[first], hashlib.sha256(b"x").hexdigest(), 1)
+    dropped = "".join(good.splitlines(keepends=True)[1:])
+    for name, listing in {
+        "a changed module": changed,
+        "a missing module": dropped,
+        "no module": "",
+    }.items():
+        if not module_problems(listing):
+            wrong.append(name)
+    for name in wrong:
+        print(f"selftest: {name} came out wrong", file=sys.stderr)
+    if not wrong:
+        print("selftest: answers and modules read right, defects refused")
+    return 1 if wrong else 0
+
+
+def main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="python ci/check_stack.py")
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument(
+        "action",
+        nargs="?",
+        choices=["prepare", "up", "check", "restart", "logs", "down"],
+    )
+    parser.add_argument("folder", nargs="?", type=Path)
+    args = parser.parse_args(argv)
+    if args.selftest:
+        return selftest()
+    if args.action is None or args.folder is None:
+        parser.error("an action and a folder")
+    actions = {
+        "prepare": prepare,
+        "up": up,
+        "check": check,
+        "restart": restart,
+        "logs": logs,
+        "down": down,
+    }
+    return actions[args.action](args.folder)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

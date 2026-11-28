@@ -21,8 +21,8 @@ env:
   # sha256 of its wheel (the pin of the release's install.sh) and of its
   # requirements.lock at the tag -- the recipe of the machine's README,
   # "pridem check in a project's CI".
-  PRIDEM_TAG: v0.1.10
-  PRIDEM_WHEEL_SHA256: 300fa81b51577ec2e73f58e7329acaf3b5e820db96ecbd5229154c94d93bc314
+  PRIDEM_TAG: v0.1.12
+  PRIDEM_WHEEL_SHA256: a748e8c2b6f726157d73b35d3b7bda853629e948ac83b86e3cebe8b104ac7402
   PRIDEM_LOCK_SHA256: a58fcf190835bda62bd2bd8c2bf875a824137de2bb105c8bfefbe8bea024d7b8
 
 jobs:
@@ -87,12 +87,43 @@ jobs:
           python ci/check_image_pins.py --selftest
           python ci/check_consumer_words.py --selftest
           python ci/check_config.py --selftest
+          python ci/check_stack.py --selftest
       - name: Images pinned by tag and digest
         run: python ci/check_image_pins.py
       - name: No word of a consumer
         run: python ci/check_consumer_words.py
       - name: primer.yaml, compose and Settings agree
         run: python ci/check_config.py
+
+  stack:
+    name: The stack with Jitsi
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install from the lock
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --require-hashes -r backend/requirements-dev.lock
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Throwaway values, never printed
+        run: python ci/check_stack.py prepare "$RUNNER_TEMP/stack"
+      - name: Up -- built, migrated, every service healthy
+        run: python ci/check_stack.py up "$RUNNER_TEMP/stack"
+      - name: The stack does what meet needs
+        run: python ci/check_stack.py check "$RUNNER_TEMP/stack"
+      - name: Stopped, up again, the same
+        run: |
+          python ci/check_stack.py restart "$RUNNER_TEMP/stack"
+          python ci/check_stack.py check "$RUNNER_TEMP/stack"
+      - name: Logs of a stack that failed
+        if: failure()
+        run: python ci/check_stack.py logs "$RUNNER_TEMP/stack"
+      - name: Down
+        if: always()
+        run: python ci/check_stack.py down "$RUNNER_TEMP/stack"
 
   image:
     name: Image
