@@ -12,6 +12,10 @@
 
 * ``app`` answers ``/ready`` with 200;
 * ``web`` passes ``/http-bind`` on to prosody;
+* ``web`` gives clients the configuration of the stand's test client
+  (DM-225): in ``/config.js`` deep linking off, the language Russian, the
+  welcome page off, the prejoin page on -- the last assignment of each, as a
+  browser applies them (a ``custom-config.js`` of a stand comes last);
 * prosody takes the token ``app/entry_token.py`` signs with the stack's
   ``MEET_JWT_SECRET`` -- a BOSH session with ``?token=`` (prosody's
   ``mod_jitsi_session``), then SASL ``ANONYMOUS`` (``mod_auth_token``): the
@@ -32,6 +36,7 @@ nothing is reached but through its edge.
 import argparse
 import hashlib
 import http.client
+import re
 import secrets
 import subprocess
 import sys
@@ -224,6 +229,57 @@ def module_problems(listing: str) -> list[str]:
     return problems
 
 
+# -- the client's configuration -----------------------------------------------
+
+# What /config.js of the web must give (DM-225): field -> its value, as
+# JavaScript writes it. A field the file does not set, or sets in a form
+# this does not read, is a problem -- never the image's default.
+CLIENT = {
+    "disableDeepLinking": "true",
+    "defaultLanguage": "'ru'",
+    "welcomePage.disabled": "true",
+    "prejoinConfig.enabled": "true",
+}
+VALUE = r"(true|false|'[^'\n]*'|\"[^\"\n]*\")"
+LINE_COMMENT = re.compile(r"^\s*//.*$", re.MULTILINE)
+
+
+def _assignments(text: str, field: str) -> list[tuple[int, str | None]]:
+    """Every place ``config.<field>`` is set in ``text``, by position, with
+    the value it gets (``None``: set in a form not read, or an object
+    without the key -- which leaves the key undefined)."""
+    found: list[tuple[int, str | None]] = []
+    owner, _, key = field.rpartition(".")
+    flat = re.compile(rf"\bconfig\.{re.escape(field)}\s*=\s*([^;]*);")
+    for match in flat.finditer(text):
+        value = re.fullmatch(VALUE, match.group(1).strip())
+        found.append((match.start(), value.group(1) if value else None))
+    if owner:
+        whole = re.compile(rf"\bconfig\.{re.escape(owner)}\s*=\s*\{{(.*?)\}};", re.S)
+        for match in whole.finditer(text):
+            inner = re.search(rf"\b{re.escape(key)}\s*:\s*([^,\n}}]*)", match.group(1))
+            value = re.fullmatch(VALUE, inner.group(1).strip()) if inner else None
+            found.append((match.start(), value.group(1) if value else None))
+    return sorted(found)
+
+
+def client_problems(text: str) -> list[str]:
+    """What differs between ``/config.js`` and the client meet needs."""
+    code = LINE_COMMENT.sub("", text)
+    problems: list[str] = []
+    for field, expected in CLIENT.items():
+        places = _assignments(code, field)
+        if not places:
+            problems.append(f"/config.js: config.{field} is not set")
+            continue
+        given = places[-1][1]
+        if given is None:
+            problems.append(f"/config.js: config.{field} is set in a form not read")
+        elif given.replace('"', "'") != expected:
+            problems.append(f"/config.js: config.{field} is {given}, not {expected}")
+    return problems
+
+
 # -- the checks ------------------------------------------------------------
 
 
@@ -282,6 +338,14 @@ def check(folder: Path) -> int:
     status, _ = request(WEB, "GET", "/http-bind")
     if status != 200:
         problems.append(f"web /http-bind: HTTP {status}")
+    status, served = request(WEB, "GET", "/config.js")
+    if status != 200:
+        problems.append(f"web /config.js: HTTP {status}")
+    else:
+        found = client_problems(served)
+        problems += found
+        if not found:
+            print(f"web: /config.js gives {', '.join(CLIENT)} as meet needs")
 
     def token(secret: str) -> str:
         signed, _ = entry_token(
@@ -359,6 +423,49 @@ def selftest() -> int:
     }.items():
         if not module_problems(listing):
             wrong.append(name)
+    client = (
+        "// Prejoin page.\nconfig.prejoinConfig = {\n    enabled: true,\n\n"
+        "    // Hides the participant name editing field.\n"
+        "    hideDisplayName: false\n};\n"
+        "// Welcome page.\nconfig.welcomePage = {\n    disabled: true\n};\n"
+        "config.enableClosePage = false;\n"
+        "// Default language.\nconfig.defaultLanguage = 'ru';\n"
+        "// Deep Linking\nconfig.disableDeepLinking = true;\n"
+    )
+    if client_problems(client):
+        wrong.append("the client as meet needs it")
+    refused = {
+        "deep linking on": client.replace(
+            "disableDeepLinking = true", "disableDeepLinking = false"
+        ),
+        "no language": client.replace("config.defaultLanguage = 'ru';\n", ""),
+        "another language": client.replace("'ru'", "'en'"),
+        "the welcome page on": client.replace("disabled: true", "disabled: false"),
+        "the prejoin page off": client.replace("enabled: true", "enabled: false"),
+        "a later assignment undoing one": client
+        + "config.disableDeepLinking = false;\n",
+        "an object without the key": client + "config.welcomePage = {\n};\n",
+        "a value in a form not read": client.replace(
+            "disableDeepLinking = true", "disableDeepLinking = True"
+        ),
+        "only a comment setting it": client.replace(
+            "config.defaultLanguage = 'ru';", "// config.defaultLanguage = 'ru';"
+        ),
+        "nothing served": "",
+    }
+    for name, text in refused.items():
+        if not client_problems(text):
+            wrong.append(f"the client with {name}")
+    taken = {
+        "a later assignment setting it right": refused["deep linking on"]
+        + "config.disableDeepLinking = true;\n",
+        "a field set alone after its object": refused["the prejoin page off"]
+        + "config.prejoinConfig.enabled = true;\n",
+        "a language in double quotes": client.replace("'ru'", '"ru"'),
+    }
+    for name, text in taken.items():
+        if client_problems(text):
+            wrong.append(f"the client with {name}")
     commit = "0" * 40
     built = build_command(Path("stack"), commit)
     for name, value in (("PRIMER_RELEASE", CI_RELEASE), ("PRIMER_COMMIT", commit)):
@@ -370,7 +477,7 @@ def selftest() -> int:
     for name in wrong:
         print(f"selftest: {name} came out wrong", file=sys.stderr)
     if not wrong:
-        print("selftest: answers, modules and the build of app read right")
+        print("selftest: answers, modules, the build of app and the client read right")
     return 1 if wrong else 0
 
 

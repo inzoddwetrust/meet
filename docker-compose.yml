@@ -162,6 +162,13 @@ services:
       ENABLE_LOBBY: "0"
       ENABLE_RECORDING: "0"
       ENABLE_TRANSCRIPTIONS: "0"
+      # the test client of the stand (DM-225): a phone joins in its browser,
+      # not offered the Jitsi app; Russian; no public page to start a
+      # meeting at the domain; the camera and microphone check before entry
+      DISABLE_DEEP_LINKING: "true"
+      DEFAULT_LANGUAGE: ru
+      ENABLE_WELCOME_PAGE: "false"
+      ENABLE_PREJOIN_PAGE: "true"
       # TLS ends at the machine's edge: the web serves plain HTTP on 8000
       DISABLE_HTTPS: "1"
       ENABLE_HTTP_REDIRECT: "0"
