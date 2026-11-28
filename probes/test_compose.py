@@ -6,6 +6,8 @@ from probes.docker import ROOT, docker
 
 STACK_ENV = {
     "POSTGRES_PASSWORD": "probe-password",
+    "MEET_JWT_SECRET": "probe-jwt-secret-of-thirty-two-characters",
+    "MEET_PUBLIC_HOST": "meet.probe.test",
 }
 
 

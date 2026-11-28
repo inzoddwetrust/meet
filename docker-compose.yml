@@ -9,6 +9,8 @@ services:
       target: runtime
     environment:
       DATABASE_URL: postgresql+asyncpg://meet:${POSTGRES_PASSWORD:?}@db:5432/meet
+      MEET_JWT_SECRET: ${MEET_JWT_SECRET:?}
+      MEET_PUBLIC_HOST: ${MEET_PUBLIC_HOST:?}
     depends_on:
       db: { condition: service_healthy }
     healthcheck:

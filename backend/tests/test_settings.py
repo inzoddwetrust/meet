@@ -4,9 +4,10 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import Settings
-from tests.conftest import COMMIT, RELEASE
+from tests.conftest import COMMIT, PUBLIC_HOST, RELEASE, settings_env
 
-GOOD = {"PRIMER_RELEASE": RELEASE, "PRIMER_COMMIT": COMMIT}
+# Changed by DM-176: the signing secret and meet's host join the build's two.
+GOOD = settings_env()
 
 
 def test_the_environment_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -16,6 +17,9 @@ def test_the_environment_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name, value)
     settings = Settings()
     assert (settings.release, settings.commit) == (RELEASE, COMMIT)
+    assert settings.jwt_secret.get_secret_value() == GOOD["MEET_JWT_SECRET"]
+    assert settings.public_host == PUBLIC_HOST
+    assert GOOD["MEET_JWT_SECRET"] not in repr(settings)
 
 
 @pytest.mark.parametrize(
@@ -23,10 +27,22 @@ def test_the_environment_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         ("PRIMER_RELEASE", ""),
         ("PRIMER_COMMIT", ""),
+        ("MEET_JWT_SECRET", ""),
+        ("MEET_JWT_SECRET", "s" * 31),
+        ("MEET_PUBLIC_HOST", ""),
+        ("MEET_PUBLIC_HOST", "https://meet.test"),
+        ("MEET_PUBLIC_HOST", "meet.test/http-bind"),
+        ("MEET_PUBLIC_HOST", "meet.test:443"),
+        ("MEET_PUBLIC_HOST", "-meet.test"),
+        ("MEET_PUBLIC_HOST", "a" * 64 + ".test"),
+        ("MEET_PUBLIC_HOST", ".".join(["a" * 60] * 5)),
     ],
 )
 def test_an_unknown_or_empty_value_names_its_variable(name: str, value: str) -> None:
-    """Changed by DM-173: the cases of ``EDITION`` went with the variable."""
+    """Changed by DM-173: the cases of ``EDITION`` went with the variable.
+
+    Changed by DM-176: the signing secret -- 32 characters at least -- and
+    meet's host -- a host name only, no scheme, port or path."""
     with pytest.raises(ValidationError, match=name):
         Settings.model_validate({**GOOD, name: value})
 

@@ -30,7 +30,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import DateTime, Text, Uuid, and_, func, literal, select, update
+from sqlalchemy import DateTime, Text, Uuid, and_, func, literal, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -66,7 +66,28 @@ class CreationKeyReused(Exception):  # noqa: N818 -- named at the gate of DM-174
 
 
 class RoleMismatch(Exception):  # noqa: N818 -- named at the gate of DM-174
-    """A participant of the meeting comes again with another role."""
+    """A participant of the meeting comes again with another role; ``role``
+    is the one it has (API v1 2)."""
+
+    def __init__(self, role: str) -> None:
+        super().__init__("the participant has another role in this meeting")
+        self.role = role
+
+
+class TooEarly(Exception):  # noqa: N818 -- the API's code, too_early
+    """Entry for this role is not open yet; ``opens_at`` -- when it opens."""
+
+    def __init__(self, opens_at: datetime) -> None:
+        super().__init__("entry for this role is not open yet")
+        self.opens_at = opens_at
+
+
+class Full(Exception):  # noqa: N818 -- the API's code, full
+    """The participants inside reach the meeting's limit."""
+
+    def __init__(self, max_participants: int) -> None:
+        super().__init__("the meeting is full")
+        self.max_participants = max_participants
 
 
 @dataclass(frozen=True)
@@ -386,7 +407,7 @@ async def ensure_participant(
     if there is None:
         return None
     if there != role:
-        raise RoleMismatch("the participant has another role in this meeting")
+        raise RoleMismatch(str(there))
     return False
 
 
@@ -574,3 +595,125 @@ def report_loop_end(task: asyncio.Task[None]) -> None:
         exc_info=error,
         extra={"event": "term.loop_died"},
     )
+
+
+# The participants of the role ``participant`` inside the meeting now: whose
+# last event of movement in it -- by the time of the fact, then by the order
+# it was written -- is ``entered``; the one asking is not counted.
+INSIDE = text(
+    """
+    SELECT count(*) FROM (
+        SELECT DISTINCT ON (e.participant_id) e.participant_id, e.kind
+        FROM events e
+        WHERE e.consumer_id = :consumer AND e.meeting_id = :meeting
+          AND e.kind IN ('entered', 'left')
+        ORDER BY e.participant_id, e.at DESC, e.id DESC
+    ) AS last
+    JOIN participants p
+      ON p.consumer_id = :consumer AND p.meeting_id = :meeting
+     AND p.participant_id = last.participant_id
+    WHERE last.kind = 'entered' AND p.role = 'participant'
+      AND last.participant_id <> :asking
+    """
+)
+
+
+async def issue_entry(
+    engine: AsyncEngine,
+    consumer: str,
+    meeting_id: UUID,
+    participant_id: str,
+    role: Role,
+) -> UUID | None:
+    """The main room a participant may enter now, the participant written --
+    or ``None`` if the meeting is not ``consumer``'s (API v1 4, DM-176).
+
+    The meeting's row is taken first; a meeting whose term has come is closed
+    by term first. The refusals, in the order of API v1 4: ``MeetingClosed``,
+    ``RoleMismatch``, ``TooEarly`` (the entry time of the role, against the
+    database's ``now()``), ``Full`` (the role ``participant`` only: the
+    others inside reach ``max_participants``; one inside already takes no
+    second place). A refusal writes no participant. Entry is a check, not a
+    place held: the hard limit is Jitsi's (DM-179).
+    """
+    refused: Exception | None = None
+    room: UUID | None = None
+    async with engine.begin() as conn:
+        found = await _lock(conn, consumer, meeting_id, settle=True)
+        if found is None:
+            return None
+        if found.closed_at is not None:
+            refused = MeetingClosed(found.closed_at, str(found.closed_by))
+        else:
+            refused, room = await _admit(
+                conn, consumer, meeting_id, participant_id, role
+            )
+    if refused is not None:
+        raise refused
+    return room
+
+
+async def _admit(
+    conn: AsyncConnection,
+    consumer: str,
+    meeting_id: UUID,
+    participant_id: str,
+    role: Role,
+) -> tuple[Exception | None, UUID | None]:
+    """The checks of an open meeting whose row ``conn`` holds, in the order
+    of API v1 4; on none refusing, the participant written and the main room."""
+    there = (
+        await conn.execute(
+            select(participants.c.role).where(
+                participants.c.consumer_id == consumer,
+                participants.c.meeting_id == meeting_id,
+                participants.c.participant_id == participant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if there is not None and there != role:
+        return RoleMismatch(str(there)), None
+    entry_from = (
+        meetings.c.host_entry_from
+        if role == "host"
+        else meetings.c.participant_entry_from
+    )
+    meeting = (
+        await conn.execute(
+            select(
+                entry_from.label("opens_at"),
+                (entry_from > func.now()).label("early"),
+                meetings.c.max_participants,
+            ).where(meetings.c.id == meeting_id, meetings.c.consumer_id == consumer)
+        )
+    ).one()
+    if meeting.early:
+        return TooEarly(meeting.opens_at), None
+    if role == "participant":
+        inside = (
+            await conn.execute(
+                INSIDE,
+                {"consumer": consumer, "meeting": meeting_id, "asking": participant_id},
+            )
+        ).scalar_one()
+        if inside >= meeting.max_participants:
+            return Full(meeting.max_participants), None
+    if there is None:
+        await conn.execute(
+            insert(participants).values(
+                consumer_id=consumer,
+                meeting_id=meeting_id,
+                participant_id=participant_id,
+                role=role,
+            )
+        )
+    room: UUID = (
+        await conn.execute(
+            select(rooms.c.id).where(
+                rooms.c.consumer_id == consumer,
+                rooms.c.meeting_id == meeting_id,
+                rooms.c.is_main,
+            )
+        )
+    ).scalar_one()
+    return None, room

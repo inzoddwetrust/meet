@@ -129,14 +129,27 @@ def query_scalar(url: str, statement: str) -> object:
     return asyncio.run(run())
 
 
+# The host of meet in tests: a name, not a secret.
+PUBLIC_HOST = "meet.test"
+
+
+def settings_env() -> dict[str, str]:
+    """The app's environment for a test; the signing secret made at run time.
+
+    Changed by DM-176: the entry tokens need ``MEET_JWT_SECRET`` and
+    ``MEET_PUBLIC_HOST``.
+    """
+    return {
+        "PRIMER_RELEASE": RELEASE,
+        "PRIMER_COMMIT": COMMIT,
+        "MEET_JWT_SECRET": secrets.token_urlsafe(32),
+        "MEET_PUBLIC_HOST": PUBLIC_HOST,
+    }
+
+
 @pytest.fixture
 def settings() -> Settings:
-    return Settings.model_validate(
-        {
-            "PRIMER_RELEASE": RELEASE,
-            "PRIMER_COMMIT": COMMIT,
-        }
-    )
+    return Settings.model_validate(settings_env())
 
 
 def client_for(app: ASGIApp) -> Iterator[TestClient]:

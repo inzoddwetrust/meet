@@ -1,4 +1,5 @@
-"""API v1 of meet: meetings -- create, read, change, close (API v1 1.0, 3).
+"""API v1 of meet: meetings -- create, read, change, close (API v1 1.0, 3);
+entries -- a short-lived token to enter a meeting (API v1 4).
 
 Every request names its consumer by ``Authorization: Bearer <key>``; the key
 resolves to the consumer (``app.consumers``) or the request is ``401``. A
@@ -14,15 +15,18 @@ out. The order: the key, the form, the meeting, its state -- a request with a
 bad key learns nothing else, not even about the form of its body.
 """
 
+import unicodedata
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import (
+    AfterValidator,
     AwareDatetime,
     BaseModel,
     BeforeValidator,
@@ -37,15 +41,21 @@ from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.config import Settings
 from app.consumers import Consumers
+from app.entry_token import entry_token
 from app.store import (
     CreationKeyReused,
+    Full,
     Meeting,
     MeetingClosed,
     MeetingParams,
+    RoleMismatch,
+    TooEarly,
     close_meeting,
     create_meeting,
     get_meeting,
+    issue_entry,
     update_meeting,
 )
 
@@ -123,6 +133,39 @@ class ChangeBody(BaseModel):
         if value is None:
             raise ValueError("has a value, never null")
         return value
+
+
+def _no_control(value: str) -> str:
+    """A display name holds no control character (Unicode ``Cc``)."""
+    if any(unicodedata.category(c) == "Cc" for c in value):
+        raise ValueError("a display name holds no control character")
+    return value
+
+
+ParticipantId = Annotated[StrictStr, Field(min_length=1, max_length=128)]
+DisplayName = Annotated[
+    StrictStr, Field(min_length=1, max_length=100), AfterValidator(_no_control)
+]
+
+
+class EntryBody(BaseModel):
+    """The body of ``POST /v1/meetings/{id}/entries`` (API v1 4). The display
+    name goes into the token and nowhere else: not to the database, not to
+    the log, not into a refusal (a ``422`` names the field, not the value)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    participant_id: ParticipantId
+    role: Literal["host", "participant"]
+    display_name: DisplayName
+
+
+@dataclass(frozen=True)
+class EntrySigning:
+    """What the app signs entries with and sends clients to."""
+
+    secret: str
+    service_url: str
 
 
 def meeting_json(meeting: Meeting) -> dict[str, object]:
@@ -248,6 +291,54 @@ async def close(meeting_id: str, who: Consumer, request: Request) -> JSONRespons
     return JSONResponse(meeting_json(meeting))
 
 
+@router.post("/meetings/{meeting_id}/entries")
+async def enter(
+    meeting_id: str, body: EntryBody, who: Consumer, request: Request
+) -> JSONResponse:
+    try:
+        room = await issue_entry(
+            _engine(request),
+            who,
+            _meeting_id(meeting_id),
+            body.participant_id,
+            body.role,
+        )
+    except MeetingClosed as closed:
+        raise RefusalError(
+            409,
+            "closed",
+            closed_at=instant(closed.closed_at),
+            closed_by=closed.closed_by,
+        ) from None
+    except RoleMismatch as mismatch:
+        raise RefusalError(409, "role_mismatch", role=mismatch.role) from None
+    except TooEarly as early:
+        raise RefusalError(409, "too_early", opens_at=instant(early.opens_at)) from None
+    except Full as full:
+        raise RefusalError(
+            409, "full", max_participants=full.max_participants
+        ) from None
+    if room is None:
+        raise RefusalError(404, "not_found")
+    signing: EntrySigning = request.app.state.entry_signing
+    token, expires = entry_token(
+        secret=signing.secret,
+        room=str(room),
+        participant_id=body.participant_id,
+        display_name=body.display_name,
+        host=body.role == "host",
+    )
+    return JSONResponse(
+        {
+            "token": token,
+            "expires_at": instant(expires),
+            "service_url": signing.service_url,
+            "room": str(room),
+        },
+        status_code=201,
+    )
+
+
 async def _refused(_: Request, error: Exception) -> JSONResponse:
     if not isinstance(error, RefusalError):
         raise error
@@ -292,9 +383,14 @@ async def _unavailable(_: Request, error: Exception) -> JSONResponse:
     return _error(503, "unavailable")
 
 
-def install_api(app: FastAPI, engine: AsyncEngine) -> None:
-    """Mount API v1 on ``app`` with its engine and its error bodies."""
+def install_api(app: FastAPI, engine: AsyncEngine, settings: Settings) -> None:
+    """Mount API v1 on ``app`` with its engine, what it signs entries with
+    and its error bodies."""
     app.state.engine = engine
+    app.state.entry_signing = EntrySigning(
+        secret=settings.jwt_secret.get_secret_value(),
+        service_url=f"https://{settings.public_host}/http-bind",
+    )
     app.include_router(router)
     app.add_exception_handler(RefusalError, _refused)
     app.add_exception_handler(RequestValidationError, _invalid)

@@ -18,7 +18,7 @@ from app.consumers import (
     parse,
 )
 from app.main import create_app
-from tests.conftest import BACKEND, COMMIT, RELEASE, new_key
+from tests.conftest import BACKEND, new_key, settings_env
 from tests.served import KEYS_FILE_VARIABLE, SERVED_FACTORY
 
 SOURCE = "keys"
@@ -188,7 +188,9 @@ def test_the_app_reads_the_secret_file_by_default() -> None:
 
 def _start(factory: str, env_extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
-    env.update(PRIMER_RELEASE=RELEASE, PRIMER_COMMIT=COMMIT, **env_extra)
+    # Changed by DM-176: the whole environment of the app, so that only the
+    # keys file decides whether it starts.
+    env.update(settings_env(), **env_extra)
     return subprocess.run(
         [
             sys.executable,

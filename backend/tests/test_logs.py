@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.database import script_head
 from primer_report import FAILED_EVENT, JsonFormatter
-from tests.conftest import BACKEND, COMMIT, RELEASE
+from tests.conftest import BACKEND, RELEASE, settings_env
 from tests.failing import FAILING_FACTORY, FAILING_MESSAGE, FAILING_PATH
 from tests.served import KEYS_FILE_VARIABLE, SERVED_FACTORY
 
@@ -56,11 +56,9 @@ def _serve_and_log(
     """
     port = _free_port()
     env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
-    env.update(
-        DATABASE_URL=database_url,
-        PRIMER_RELEASE=RELEASE,
-        PRIMER_COMMIT=COMMIT,
-    )
+    # Changed by DM-176: the whole environment of the app, the entry
+    # signing secret and meet's host with the build's two.
+    env.update(settings_env(), DATABASE_URL=database_url)
     env[KEYS_FILE_VARIABLE] = str(keys_file)
     proc = subprocess.Popen(
         [

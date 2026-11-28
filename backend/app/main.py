@@ -77,7 +77,7 @@ def create_app(
 
     app = FastAPI(title=SERVICE, lifespan=lifespan)
     app.state.consumers = consumers
-    install_api(app, engine)
+    install_api(app, engine, settings)
     report = PrimerReport(
         service=SERVICE,
         release=settings.release,

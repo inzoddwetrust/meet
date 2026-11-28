@@ -12,6 +12,10 @@ stacks:
 
 env:
   POSTGRES_PASSWORD: { source: minted }
+  # signs the entry tokens (DM-176); prosody checks them with the same value (DM-178)
+  MEET_JWT_SECRET: { source: minted }
+  # meet's own domain: the clients' signalling, https://<host>/http-bind
+  MEET_PUBLIC_HOST: { source: passport, key: domains.meet }
   # the consumers and their keys, one "<consumer id>:<key>" per line; the app
   # reads the file at this path (app/consumers.py, CONSUMER_KEYS_FILE)
   MEET_CONSUMER_KEYS: { source: asked, file: { path: /run/secrets/consumer_keys } }
