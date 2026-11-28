@@ -142,8 +142,28 @@ def prepare(folder: Path) -> int:
     return 0
 
 
+# The build arguments the machine gives every build on a box (contract 3
+# rule 19; pridem/steps/build.py, build_args): the app's Dockerfile refuses a
+# build without them, and compose may not carry them (``args`` is off the
+# machine's list of build keys). Fix of DM-178.
+BUILD_ARGS = ("PRIMER_RELEASE", "PRIMER_COMMIT")
+CI_RELEASE = "ci"
+
+
+def build_command(folder: Path, commit: str) -> list[str]:
+    """``compose build app`` with the build arguments the machine gives."""
+    values = {"PRIMER_RELEASE": CI_RELEASE, "PRIMER_COMMIT": commit}
+    given = [
+        part
+        for name in BUILD_ARGS
+        for part in ("--build-arg", f"{name}={values[name]}")
+    ]
+    return compose(folder, "build", *given, "app")
+
+
 def up(folder: Path) -> int:
-    run(compose(folder, "build", "app"))
+    commit = run(["git", "rev-parse", "HEAD"], capture=True).strip()
+    run(build_command(folder, commit))
     run(compose(folder, "up", "-d", "--wait", "--wait-timeout", WAIT_S, "db"))
     run(
         compose(
@@ -339,10 +359,18 @@ def selftest() -> int:
     }.items():
         if not module_problems(listing):
             wrong.append(name)
+    commit = "0" * 40
+    built = build_command(Path("stack"), commit)
+    for name, value in (("PRIMER_RELEASE", CI_RELEASE), ("PRIMER_COMMIT", commit)):
+        argument = f"{name}={value}"
+        if argument not in built or built[built.index(argument) - 1] != "--build-arg":
+            wrong.append(f"the build of app without {name}")
+    if built[-1] != "app" or "build" not in built:
+        wrong.append("the build of something else than app")
     for name in wrong:
         print(f"selftest: {name} came out wrong", file=sys.stderr)
     if not wrong:
-        print("selftest: answers and modules read right, defects refused")
+        print("selftest: answers, modules and the build of app read right")
     return 1 if wrong else 0
 
 
