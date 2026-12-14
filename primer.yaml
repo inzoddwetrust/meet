@@ -25,6 +25,8 @@ env:
   TURN_SECRET: { source: minted }
   # the public address of the box, which the video bridge and TURN announce
   MEET_PUBLIC_IP: { source: param }
+  # prosody calls app's internal path with it (DM-179)
+  MEET_PROSODY_SECRET: { source: minted }
 
 host:
   domains: [meet, api]
@@ -34,7 +36,13 @@ host:
       to: "web:8000"
       paths:
         /http-bind: { read_timeout: 150s, buffering: false }
-    api: { to: "app:8000" }
+    # only /v1/ goes out (contract 3 rule 82): app's internal path
+    # /internal/prosody/ is never reached through the edge (DM-179)
+    api:
+      to: "app:8000"
+      only: true
+      paths:
+        /v1/: {}
   ports:
     - { proto: udp, port: 10000 }        # the video bridge
     - { proto: udp, port: 3478 }         # TURN

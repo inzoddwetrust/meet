@@ -36,12 +36,15 @@ nothing is reached but through its edge.
 import argparse
 import hashlib
 import http.client
+import json
 import re
 import secrets
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
@@ -99,6 +102,7 @@ SECRETS = (
     "JICOFO_AUTH_PASSWORD",
     "JVB_AUTH_PASSWORD",
     "TURN_SECRET",
+    "MEET_PROSODY_SECRET",
 )
 PLACES = {"MEET_PUBLIC_HOST": "meet.ci.test", "MEET_PUBLIC_IP": "192.0.2.10"}
 
@@ -384,9 +388,205 @@ def check(folder: Path) -> int:
     problems += found
     if not found:
         print(f"prosody: {len(MODULES)} modules are those of jitsi-meet c5bf994")
+    problems += chain(folder)
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0
+
+
+# -- the chain prosody -> app (DM-179) ----------------------------------------------
+
+XMPP_CLIENT = "jabber:client"
+MUC = f"muc.{JWT_XMPP_DOMAIN}"
+FOCUS = f"focus.{JWT_XMPP_DOMAIN}"
+END_CONFERENCE = f"endconference.{JWT_XMPP_DOMAIN}"
+XMPP_WAIT_S = 30.0
+
+
+class Xmpp:
+    """A client of prosody over BOSH through web, stdlib only: the token and
+    the room in the address (``?token=&room=``, which ``mod_end_conference``
+    needs), SASL ``ANONYMOUS``, a resource bound."""
+
+    def __init__(self, token: str, room: str) -> None:
+        self.query = f"?token={quote(token)}&room={quote(room)}"
+        self.rid = secrets.randbelow(10**9) + 10**6
+        self.sid = ""
+        self.inbox: list[ET.Element] = []
+
+    def _post(self, attrs: str, payload: str = "") -> list[ET.Element]:
+        self.rid += 1
+        sid = f" sid='{self.sid}'" if self.sid else ""
+        status, answer = request(
+            WEB,
+            "POST",
+            f"/http-bind{self.query}",
+            f"<body rid='{self.rid}'{sid} xmlns='{BOSH}' {attrs}>{payload}</body>",
+        )
+        if status != 200:
+            raise SystemExit(f"BOSH: HTTP {status}")
+        body = ET.fromstring(answer)  # noqa: S314 -- our own stack
+        if body.get("type") == "terminate":
+            raise SystemExit(f"BOSH: terminated, {body.get('condition')}")
+        if not self.sid:
+            self.sid = body.get("sid") or ""
+        return list(body)
+
+    def send(self, stanza: str = "") -> None:
+        self.inbox += self._post("", stanza)
+
+    def open(self) -> None:
+        self.inbox += self._post(
+            f"to='{JWT_XMPP_DOMAIN}' xml:lang='en' wait='10' hold='1'"
+            " ver='1.6' xmpp:version='1.0' xmlns:xmpp='urn:xmpp:xbosh'"
+        )
+        self.send(f"<auth xmlns='{SASL}' mechanism='ANONYMOUS'/>")
+        self.wait(lambda e: e.tag in (f"{{{SASL}}}success", f"{{{SASL}}}failure"))
+        if not any(e.tag == f"{{{SASL}}}success" for e in self.inbox):
+            raise SystemExit("XMPP: the token of app was not taken")
+        self.inbox.clear()
+        self.inbox += self._post(
+            f"to='{JWT_XMPP_DOMAIN}' xml:lang='en' xmpp:restart='true'"
+            " xmlns:xmpp='urn:xmpp:xbosh'"
+        )
+        self.send(
+            f"<iq xmlns='{XMPP_CLIENT}' type='set' id='bind'>"
+            "<bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></iq>"
+        )
+        self.wait(lambda e: e.tag == f"{{{XMPP_CLIENT}}}iq" and e.get("id") == "bind")
+
+    def wait(self, wanted: Callable[[ET.Element], bool]) -> ET.Element:
+        deadline = time.monotonic() + XMPP_WAIT_S
+        while time.monotonic() < deadline:
+            for element in self.inbox:
+                if wanted(element):
+                    return element
+            self.send()
+        raise SystemExit("XMPP: no answer in time")
+
+    def conference(self, room: str, iq_id: str) -> ET.Element:
+        """The conference IQ to jicofo -- what mod_reservations asks app on."""
+        self.send(
+            f"<iq xmlns='{XMPP_CLIENT}' type='set' to='{FOCUS}' id='{iq_id}'>"
+            f"<conference xmlns='http://jitsi.org/protocol/focus'"
+            f" room='{room}@{MUC}' machine-uid='ci'/></iq>"
+        )
+        return self.wait(
+            lambda e: e.tag == f"{{{XMPP_CLIENT}}}iq" and e.get("id") == iq_id
+        )
+
+    def join(self, room: str, nick: str) -> None:
+        self.send(
+            f"<presence xmlns='{XMPP_CLIENT}' to='{room}@{MUC}/{nick}'>"
+            "<x xmlns='http://jabber.org/protocol/muc'/></presence>"
+        )
+        self.wait(
+            lambda e: (
+                e.tag == f"{{{XMPP_CLIENT}}}presence"
+                and (e.get("from") or "").endswith(f"/{nick}")
+            )
+        )
+
+    def leave(self, room: str, nick: str) -> None:
+        self.send(
+            f"<presence xmlns='{XMPP_CLIENT}' type='unavailable'"
+            f" to='{room}@{MUC}/{nick}'/>"
+        )
+
+    def end_conference(self) -> None:
+        self.send(
+            f"<message xmlns='{XMPP_CLIENT}' to='{END_CONFERENCE}'>"
+            "<end_conference/></message>"
+        )
+
+
+def _api(key: str, method: str, path: str, body: object = None) -> dict[str, object]:
+    connection = http.client.HTTPConnection(*APP, timeout=30)
+    try:
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        payload = None if body is None else json.dumps(body)
+        connection.request(method, path, body=payload, headers=headers)
+        response = connection.getresponse()
+        answer: dict[str, object] = json.loads(response.read() or b"{}")
+        if response.status >= 300:
+            raise SystemExit(f"API {method} {path}: HTTP {response.status} {answer}")
+        return answer
+    finally:
+        connection.close()
+
+
+def _feed_until(
+    key: str, wanted: Callable[[dict[str, object]], bool]
+) -> dict[str, object]:
+    deadline = time.monotonic() + XMPP_WAIT_S
+    while time.monotonic() < deadline:
+        events = _api(key, "GET", "/v1/events?limit=500")["events"]
+        if not isinstance(events, list):
+            raise SystemExit("the feed: no list of events")
+        for event in events:
+            if wanted(event):
+                return event  # type: ignore[no-any-return]
+        time.sleep(0.5)
+    raise SystemExit("the feed: the event did not come in time")
+
+
+def chain(folder: Path) -> list[str]:
+    """A meeting made by API, its host in by the token over BOSH: the
+    conference IQ makes prosody ask app (the reservation), joining writes
+    ``entered``, leaving ``left``; in again and ``<end_conference/>`` --
+    ``closed`` by ``host``. Every fact read back from ``/v1/events``."""
+    key = (folder / "consumer_keys").read_text("utf-8").split(":", 1)[1].strip()
+    closes = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meeting = _api(
+        key, "POST", "/v1/meetings", {"closes_at": closes, "max_participants": 2}
+    )
+    meeting_id = str(meeting["id"])
+    host = "ci-host"
+
+    def entry() -> tuple[str, str]:
+        given = _api(
+            key,
+            "POST",
+            f"/v1/meetings/{meeting_id}/entries",
+            {"participant_id": host, "role": "host", "display_name": "ci"},
+        )
+        return str(given["token"]), str(given["room"])
+
+    def movement(kind: str) -> Callable[[dict[str, object]], bool]:
+        return lambda e: (
+            e.get("meeting_id") == meeting_id
+            and e.get("kind") == kind
+            and e.get("participant_id") == host
+        )
+
+    token, room = entry()
+    first = Xmpp(token, room)
+    first.open()
+    answer = first.conference(room, "c1")
+    if answer.get("type") != "result":
+        return [f"prosody: the conference IQ was answered {answer.get('type')}"]
+    first.join(room, "ci1")
+    entered = _feed_until(key, movement("entered"))
+    first.leave(room, "ci1")
+    left = _feed_until(key, movement("left"))
+    print(f"prosody -> app: entered {entered['event_id']}, left {left['event_id']}")
+
+    token, room = entry()
+    second = Xmpp(token, room)
+    second.open()
+    second.conference(room, "c2")
+    second.join(room, "ci2")
+    second.end_conference()
+    closed = _feed_until(
+        key, lambda e: e.get("meeting_id") == meeting_id and e.get("kind") == "closed"
+    )
+    read = _api(key, "GET", f"/v1/meetings/{meeting_id}")
+    problems = []
+    if closed.get("closed_by") != "host" or read.get("closed_by") != "host":
+        problems.append(f"the end by the host closed by {closed.get('closed_by')}")
+    else:
+        print("prosody -> app: <end_conference/> closed the meeting by host")
+    return problems
 
 
 # -- selftest --------------------------------------------------------------

@@ -18,17 +18,21 @@ each with a safe default of meet. The deploy machine of Primer installs it from
   volumes outlive `destroy` and `reinstall`. Its environment:
   `POSTGRES_PASSWORD`, `MEET_JWT_SECRET` (signs the entry tokens; prosody
   checks them with it), `JICOFO_AUTH_PASSWORD`, `JVB_AUTH_PASSWORD`,
-  `TURN_SECRET` -- minted by the machine; `MEET_PUBLIC_HOST` -- the domain
+  `TURN_SECRET`, `MEET_PROSODY_SECRET` (prosody shows it on app's internal path) -- minted by the machine; `MEET_PUBLIC_HOST` -- the domain
   `meet` of the passport; `MEET_PUBLIC_IP` -- the box's public address, a
   parameter; and `MEET_CONSUMER_KEYS`, a secret file the owner gives in the
   passport -- the consumers of meet and their keys, one `<consumer id>:<key>`
   per line, one or two keys each; the app reads it at
   `/run/secrets/consumer_keys` once at start and does not start on a file it
   cannot use. `host`: the domains `meet` (Jitsi's web; its BOSH at
-  `/http-bind`, unbuffered, read for 150 s) and `api` (the app); the ports
+  `/http-bind`, unbuffered, read for 150 s) and `api` (the app, only `/v1/` opened: `only: true`); the ports
   of the video bridge (10000/udp) and of TURN (3478 udp and tcp, relay
   49160--49199/udp). Entry is by the app's token only: no guests, no empty
-  token; signalling is BOSH, no WebSocket.
+  token; signalling is BOSH, no WebSocket. prosody asks the app before it
+  makes a conference (`mod_reservations`) and tells it who enters and leaves
+  each room and when a room is destroyed (meet's own module
+  `prosody/mod_meet.lua`, mounted read-only) -- on the app's internal path
+  `/internal/prosody/`, which the public route never reaches.
 - `backend/` -- the app: FastAPI, SQLAlchemy (async), Postgres, alembic.
   `primer_report/` serves `/health` and `/ready` and writes JSON logs with
   `X-Request-ID` -- a copy of `primer-blank@754f856:backend/primer_report`,
@@ -50,9 +54,11 @@ each with a safe default of meet. The deploy machine of Primer installs it from
 CI (`.github/workflows/ci.yml`) runs five jobs: backend (ruff, mypy, pytest
 against Postgres), checks of the repository, the stack with Jitsi (up with
 throwaway values, healthy; prosody takes the app's token and refuses none and
-another secret's; its modules are those of the release; stopped and up again),
+another secret's; its modules are those of the release; a host in by the token
+over BOSH -- entered, left, and the end for everyone -- read back from the
+feed; stopped and up again),
 image (the pins resolve, the probes) and `pridem check` of the repository at
-the machine's release `v0.1.12`.
+the machine's release `v0.1.25`.
 
 ## Tests on your machine
 

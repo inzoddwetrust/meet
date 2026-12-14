@@ -18,6 +18,7 @@ from app.api import install_api
 from app.config import Settings
 from app.consumers import CONSUMER_KEYS_FILE, load
 from app.database import at_head, database_url, make_engine, read_revision, script_head
+from app.internal import install_internal
 from app.store import report_loop_end, run_term_closing
 from primer_report import Limits, PrimerReport, Seams
 
@@ -78,6 +79,7 @@ def create_app(
     app = FastAPI(title=SERVICE, lifespan=lifespan)
     app.state.consumers = consumers
     install_api(app, engine, settings)
+    install_internal(app, settings.prosody_secret.get_secret_value())
     report = PrimerReport(
         service=SERVICE,
         release=settings.release,

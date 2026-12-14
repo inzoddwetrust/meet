@@ -29,6 +29,8 @@ def test_the_environment_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
         ("PRIMER_COMMIT", ""),
         ("MEET_JWT_SECRET", ""),
         ("MEET_JWT_SECRET", "s" * 31),
+        ("MEET_PROSODY_SECRET", ""),
+        ("MEET_PROSODY_SECRET", "s" * 31),
         ("MEET_PUBLIC_HOST", ""),
         ("MEET_PUBLIC_HOST", "https://meet.test"),
         ("MEET_PUBLIC_HOST", "meet.test/http-bind"),
@@ -42,7 +44,8 @@ def test_an_unknown_or_empty_value_names_its_variable(name: str, value: str) -> 
     """Changed by DM-173: the cases of ``EDITION`` went with the variable.
 
     Changed by DM-176: the signing secret -- 32 characters at least -- and
-    meet's host -- a host name only, no scheme, port or path."""
+    meet's host -- a host name only, no scheme, port or path. Changed by
+    DM-179: prosody's secret, 32 characters at least too."""
     with pytest.raises(ValidationError, match=name):
         Settings.model_validate({**GOOD, name: value})
 

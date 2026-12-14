@@ -11,6 +11,7 @@ services:
       DATABASE_URL: postgresql+asyncpg://meet:${POSTGRES_PASSWORD:?}@db:5432/meet
       MEET_JWT_SECRET: ${MEET_JWT_SECRET:?}
       MEET_PUBLIC_HOST: ${MEET_PUBLIC_HOST:?}
+      MEET_PROSODY_SECRET: ${MEET_PROSODY_SECRET:?}
     depends_on:
       db: { condition: service_healthy }
     healthcheck:
@@ -73,10 +74,22 @@ services:
       TURN_PORT: "3478"
       TURN_TRANSPORT: udp,tcp
       TURN_CREDENTIALS: ${TURN_SECRET:?}
+      # prosody -> app (DM-179): app is asked before a conference is made
+      # (mod_reservations) and told who enters and leaves (meet's mod_meet).
+      # GLOBAL_CONFIG: lines split at a literal backslash-n by the image's tpl
+      # (prosody.cfg.lua:423-424) -- single quotes keep it literal here; the
+      # secret is put in by compose, never written in the repository.
+      PROSODY_RESERVATION_ENABLED: "true"
+      PROSODY_RESERVATION_REST_BASE_URL: http://app:8000/internal/prosody
+      XMPP_MUC_MODULES: meet
+      GLOBAL_CONFIG: 'reservations_api_headers = { ["X-Meet-Prosody"] = "${MEET_PROSODY_SECRET:?}" }\nmeet_api = "http://app:8000/internal/prosody"\nmeet_api_secret = "${MEET_PROSODY_SECRET:?}"\nmeet_breakout_muc = "breakout.meet.jitsi"'
       TZ: UTC
     volumes:
       - prosody-config:/config
       - prosody-data:/var/lib/prosody
+      # meet's own module, read-only (the machine makes every bind of the
+      # release read-only too: contract 3 rule 54)
+      - ./prosody/mod_meet.lua:/prosody-plugins-custom/mod_meet.lua:ro
     healthcheck:
       test: ["CMD", "curl", "-fs", "-o", "/dev/null", "http://127.0.0.1:5280/http-bind"]
       interval: 10s

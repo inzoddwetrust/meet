@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     commit: str = Field(validation_alias="PRIMER_COMMIT", min_length=1)
     # 32 characters at least: an HMAC-SHA256 key shorter than its hash is weak.
     jwt_secret: SecretStr = Field(validation_alias="MEET_JWT_SECRET", min_length=32)
+    # The secret prosody calls app's internal path with (DM-179): minted.
+    prosody_secret: SecretStr = Field(
+        validation_alias="MEET_PROSODY_SECRET", min_length=32
+    )
     public_host: str = Field(
         validation_alias="MEET_PUBLIC_HOST", max_length=253, pattern=HOST
     )

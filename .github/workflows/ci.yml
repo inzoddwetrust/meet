@@ -21,8 +21,8 @@ env:
   # sha256 of its wheel (the pin of the release's install.sh) and of its
   # requirements.lock at the tag -- the recipe of the machine's README,
   # "pridem check in a project's CI".
-  PRIDEM_TAG: v0.1.12
-  PRIDEM_WHEEL_SHA256: a748e8c2b6f726157d73b35d3b7bda853629e948ac83b86e3cebe8b104ac7402
+  PRIDEM_TAG: v0.1.25
+  PRIDEM_WHEEL_SHA256: b884f0c9f5838dd354f897830970f57a1ea90466daf50288d4c808e04eb2b8f2
   PRIDEM_LOCK_SHA256: a58fcf190835bda62bd2bd8c2bf875a824137de2bb105c8bfefbe8bea024d7b8
 
 jobs:

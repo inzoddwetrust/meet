@@ -341,28 +341,39 @@ async def update_meeting(
     return meeting
 
 
-async def add_room(engine: AsyncEngine, consumer: str, meeting_id: UUID) -> UUID | None:
-    """A new child room of the meeting; ``None`` if the meeting is not
-    ``consumer``'s; ``MeetingClosed`` if it is closed, and no room."""
+async def add_room(
+    engine: AsyncEngine,
+    consumer: str,
+    meeting_id: UUID,
+    room_id: UUID | None = None,
+) -> UUID | None:
+    """A new child room of the meeting -- with ``room_id``, under that id (a
+    breakout room of Jitsi, named by its node, DM-179); ``None`` if the
+    meeting is not ``consumer``'s; ``MeetingClosed`` if it is closed, and no
+    room. The meeting's row first; one whose term has come is closed by term
+    first, in this transaction, and is closed (DM-175 rule of the touch, the
+    comment of DM-179)."""
+    refused: MeetingClosed | None = None
+    room: UUID | None = None
     async with engine.begin() as conn:
-        found = (
-            await conn.execute(
-                select(meetings.c.closed_at, meetings.c.closed_by)
-                .where(meetings.c.id == meeting_id, meetings.c.consumer_id == consumer)
-                .with_for_update(key_share=True)
-            )
-        ).first()
+        found = await _lock(conn, consumer, meeting_id, settle=True)
         if found is None:
             return None
         if found.closed_at is not None:
-            raise MeetingClosed(found.closed_at, str(found.closed_by))
-        room: UUID = (
-            await conn.execute(
-                insert(rooms)
-                .values(consumer_id=consumer, meeting_id=meeting_id, is_main=False)
-                .returning(rooms.c.id)
-            )
-        ).scalar_one()
+            refused = MeetingClosed(found.closed_at, str(found.closed_by))
+        else:
+            values: dict[str, object] = {
+                "consumer_id": consumer,
+                "meeting_id": meeting_id,
+                "is_main": False,
+            }
+            if room_id is not None:
+                values["id"] = room_id
+            room = (
+                await conn.execute(insert(rooms).values(**values).returning(rooms.c.id))
+            ).scalar_one()
+    if refused is not None:
+        raise refused
     return room
 
 
@@ -828,3 +839,146 @@ async def feed(
         held = bool((await conn.execute(HELD, params)).scalar_one())
         holder = await oldest_writer(conn) if held else None
     return FeedPage(events=[], position=after, held=held, holder=holder)
+
+
+# -- prosody -> app (DM-179) -------------------------------------------------------
+
+# The reason prosody destroys a room with when a moderator ends the meeting
+# for everyone (mod_end_conference) -- and when app ends the call
+# (mod_muc_end_meeting, DM-216): the text alone does not tell the two apart.
+# Order does: app closes the meeting in the base before it ends the call, so
+# this reason on an open meeting is its host's (DM-170 addition of 28.11).
+TERMINATED = "The meeting has been terminated"
+
+
+class NotMeet(Exception):  # noqa: N818 -- a refusal of the internal path
+    """The room names no main room of a meeting of meet."""
+
+
+class TooEarlyForAll(Exception):  # noqa: N818 -- a refusal of the internal path
+    """No role may enter yet: the room is not to be made yet."""
+
+
+@dataclass(frozen=True)
+class Reservation:
+    """What prosody may make a conference with: the meeting's main room, how
+    long it may last."""
+
+    meeting_id: UUID
+    room_id: UUID
+    duration_s: int
+
+
+MAIN_ROOM = text(
+    """
+    SELECT r.meeting_id, r.consumer_id
+    FROM rooms r
+    WHERE r.id = :room AND r.is_main
+    """
+)
+
+ENTRY_AND_TERM = text(
+    """
+    SELECT
+      host_entry_from IS NOT NULL AND host_entry_from > now()
+        AND participant_entry_from IS NOT NULL AND participant_entry_from > now()
+        AS early,
+      greatest(1, ceil(extract(epoch FROM closes_at - now())))::bigint AS duration_s
+    FROM meetings
+    WHERE id = :meeting AND consumer_id = :consumer
+    """
+)
+
+
+async def _main_room(conn: AsyncConnection, room_id: UUID) -> tuple[UUID, str] | None:
+    """The meeting and consumer a main room belongs to -- from the base, never
+    from what the caller says."""
+    row = (await conn.execute(MAIN_ROOM, {"room": room_id})).first()
+    return None if row is None else (row.meeting_id, str(row.consumer_id))
+
+
+async def reserve(engine: AsyncEngine, room_id: UUID) -> Reservation:
+    """May prosody make the conference of ``room_id`` now: its meeting's main
+    room, open, its entry open to some role. The meeting's row first; one whose
+    term has come is closed by term first, and is closed. ``duration_s`` -- to
+    the meeting's term, at least 1. Refusals: ``NotMeet``, ``MeetingClosed``,
+    ``TooEarlyForAll``."""
+    refused: Exception | None = None
+    reservation: Reservation | None = None
+    async with engine.begin() as conn:
+        owner = await _main_room(conn, room_id)
+        if owner is None:
+            raise NotMeet(str(room_id))
+        meeting_id, consumer = owner
+        found = await _lock(conn, consumer, meeting_id, settle=True)
+        if found is None:
+            raise NotMeet(str(room_id))
+        if found.closed_at is not None:
+            refused = MeetingClosed(found.closed_at, str(found.closed_by))
+        else:
+            row = (
+                await conn.execute(
+                    ENTRY_AND_TERM, {"meeting": meeting_id, "consumer": consumer}
+                )
+            ).one()
+            if row.early:
+                refused = TooEarlyForAll(str(room_id))
+            else:
+                reservation = Reservation(meeting_id, room_id, int(row.duration_s))
+    if refused is not None:
+        raise refused
+    if reservation is None:
+        raise RuntimeError("a reservation neither made nor refused")
+    return reservation
+
+
+async def jitsi_event(
+    engine: AsyncEngine,
+    main_room_id: UUID,
+    room_id: UUID,
+    participant_id: str,
+    kind: Movement,
+    at: datetime,
+    key: str,
+) -> int:
+    """A movement prosody saw, written once per ``key``: in the meeting whose
+    main room is ``main_room_id`` -- found in the base -- and in ``room_id``,
+    the main room or a breakout room, which is written as a room of the
+    meeting at its first event. ``NotMeet`` -- no such main room or a room of
+    another meeting; ``MeetingClosed`` -- a new breakout room of a closed one."""
+    async with engine.connect() as conn:
+        owner = await _main_room(conn, main_room_id)
+        known = (
+            await conn.execute(select(rooms.c.meeting_id).where(rooms.c.id == room_id))
+        ).first()
+    if owner is None:
+        raise NotMeet(str(main_room_id))
+    meeting_id, consumer = owner
+    if known is None:
+        await add_room(engine, consumer, meeting_id, room_id)
+    elif known.meeting_id != meeting_id:
+        raise NotMeet(str(room_id))
+    written = await record_event(
+        engine, consumer, meeting_id, kind, room_id, participant_id, at, key
+    )
+    if written is None:
+        raise NotMeet(str(main_room_id))
+    return written
+
+
+async def room_destroyed(
+    engine: AsyncEngine, room_id: UUID, reason: str | None, at: datetime
+) -> Meeting | None:
+    """prosody destroyed a room. A main room destroyed with ``TERMINATED`` on
+    an open meeting -- its host ended it: the meeting is closed by ``host``.
+    Every other end (it emptied, its duration ran out) closes nothing; the
+    touch closes a meeting whose term has come by term. A breakout room's end
+    closes nothing (TZ 5.4). ``None`` -- not a main room of meet."""
+    async with engine.connect() as conn:
+        owner = await _main_room(conn, room_id)
+    if owner is None:
+        return None
+    meeting_id, consumer = owner
+    if reason == TERMINATED:
+        return await close_meeting(engine, consumer, meeting_id, "host", at)
+    return await get_meeting(engine, consumer, meeting_id)

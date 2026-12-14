@@ -137,12 +137,14 @@ def settings_env() -> dict[str, str]:
     """The app's environment for a test; the signing secret made at run time.
 
     Changed by DM-176: the entry tokens need ``MEET_JWT_SECRET`` and
-    ``MEET_PUBLIC_HOST``.
+    ``MEET_PUBLIC_HOST``. Changed by DM-179: the internal path needs
+    ``MEET_PROSODY_SECRET``.
     """
     return {
         "PRIMER_RELEASE": RELEASE,
         "PRIMER_COMMIT": COMMIT,
         "MEET_JWT_SECRET": secrets.token_urlsafe(32),
+        "MEET_PROSODY_SECRET": secrets.token_urlsafe(32),
         "MEET_PUBLIC_HOST": PUBLIC_HOST,
     }
 

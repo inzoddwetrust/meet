@@ -6,27 +6,26 @@
 A key of the configuration lives in several places at once (par0 14): ``env``
 of ``primer.yaml``, the compose file, the settings of the app. ``pridem check``
 reads ``primer.yaml`` and compose each by the machine's rules, but not every
-place against the others. This check does, six ways:
+place against the others. This check does, four ways:
 
 a) every key of ``env`` is a variable of the compose file of a stack (``${KEY``)
    or a secret file (``asked`` with ``file``: no variable, read by its path);
-b) the ``app`` service and every ``test.services`` of a stack are services of
-   its compose file -- the machine finds a missing one only on a box
-   (``test-service-unknown``), not in ``pridem check``;
-c) every required field of ``Settings`` (no default) comes in the environment
+b) every required field of ``Settings`` (no default) comes in the environment
    of the ``app`` service in compose, or is one the machine sets itself
    (``MACHINE_SETS``, each with its source);
-d) every secret file of ``env`` is read by the code at its ``file.path``: the
+c) every secret file of ``env`` is read by the code at its ``file.path``: the
    constant ``SECRET_FILES`` names for it holds that same path, and no
    constant there stands for a key ``env`` does not declare as a file;
-e) prosody takes the entry tokens app signs (DM-176, DM-178): in the
+d) prosody takes the entry tokens app signs (DM-176, DM-178): in the
    environment of the compose service ``prosody``, ``JWT_APP_ID`` and
    ``JWT_ACCEPTED_ISSUERS`` are ``JWT_APP_ID`` of ``app/entry_token.py``,
    ``JWT_ACCEPTED_AUDIENCES`` its ``JWT_AUDIENCE``, ``XMPP_DOMAIN`` its
-   ``JWT_XMPP_DOMAIN``, and ``JWT_APP_SECRET`` the variable app signs with;
-f) the ports the compose file of a stack publishes are exactly its
-   ``host.ports`` -- ``pridem check`` refuses a published port the stack
-   does not declare, not a declared port compose does not publish (DM-178).
+   ``JWT_XMPP_DOMAIN``, and ``JWT_APP_SECRET`` the variable app signs with.
+
+The names of ``primer.yaml`` against compose (``app.service``,
+``test.services``) and the ports of ``host.ports`` against what compose
+publishes, both ways, the machine checks itself since ``v0.1.13`` (DM-220,
+DM-209); this check left them with the move to ``v0.1.25`` (DM-179).
 
 Nothing checked is a problem too: a check that finds no key, no service or no
 required field to check proves nothing.
@@ -177,49 +176,6 @@ def token_problems(root: Path, prosody: dict[str, object]) -> list[str]:
     return problems
 
 
-def published(services: dict[str, object]) -> set[tuple[str, int]]:
-    """The (protocol, port of the host) every service of a compose publishes:
-    ``[ip:]host[-host]:container[/proto]`` or the long form."""
-    found: set[tuple[str, int]] = set()
-    for raw in services.values():
-        service = _mapping(raw, "service")
-        ports = service.get("ports") or []
-        for port in ports if isinstance(ports, list) else []:
-            if isinstance(port, dict):
-                proto = str(port.get("protocol", "tcp"))
-                start, _, end = str(port.get("published", "")).partition("-")
-            else:
-                text, _, proto = str(port).partition("/")
-                parts = text.split(":")
-                if len(parts) < 2:
-                    continue  # no host port: not published on the host
-                start, _, end = parts[-2].partition("-")
-            first = int(start)
-            for number in range(first, int(end or first) + 1):
-                found.add((proto or "tcp", number))
-    return found
-
-
-def port_problems(
-    entry: str, stack: dict[str, object], services: dict[str, object]
-) -> list[str]:
-    """(f): a stack's host.ports and what its compose publishes are equal."""
-    host = _mapping(stack.get("host", {}) or {}, f"stacks.{entry}.host")
-    declared: set[tuple[str, int]] = set()
-    ports = host.get("ports") or []
-    for raw in ports if isinstance(ports, list) else []:
-        port = _mapping(raw, "port")
-        declared.add((str(port.get("proto")), int(str(port.get("port")))))
-    shown = published(services)
-    return [
-        f"stacks.{entry}: {proto}/{number} in host.ports, published by no service"
-        for proto, number in sorted(declared - shown)
-    ] + [
-        f"stacks.{entry}: {proto}/{number} published, not in host.ports"
-        for proto, number in sorted(shown - declared)
-    ]
-
-
 def required_settings(root: Path) -> list[str]:
     """The variable of every required field of ``Settings`` in ``root``."""
     file = root / SETTINGS_FILE
@@ -241,14 +197,6 @@ def required_settings(root: Path) -> list[str]:
             raise ValueError(f"Settings.{name}: its variable is not one name")
         names.append(alias)
     return names
-
-
-def _with_host(
-    primer: dict[str, object], stack: dict[str, object]
-) -> dict[str, object]:
-    """A service's ``host`` is top-level in primer.yaml (one stack); a stack's
-    own is its own."""
-    return stack if "host" in stack else {**stack, "host": primer.get("host", {})}
 
 
 def collect(root: Path) -> list[str]:
@@ -274,27 +222,13 @@ def collect(root: Path) -> list[str]:
 
         app = _mapping(stack.get("app", {}), f"stacks.{entry}.app")
         app_service = app.get("service")
-        if app_service not in services:
-            problems.append(
-                f"stacks.{entry}.app.service {app_service!r}"
-                f" is not a service of {compose_file}"
-            )
-        else:
+        if app_service in services:
             app_env |= _environment(_mapping(services[app_service], "app"))
-        problems += port_problems(entry, _with_host(primer, stack), services)
         if PROSODY_SERVICE in services:
             prosody_seen = True
             problems += token_problems(
                 root, _mapping(services[PROSODY_SERVICE], PROSODY_SERVICE)
             )
-        test = _mapping(stack.get("test", {}), f"stacks.{entry}.test")
-        needed = test.get("services", [])
-        for name in needed if isinstance(needed, list) else [needed]:
-            if name not in services:
-                problems.append(
-                    f"stacks.{entry}.test.services {name!r}"
-                    f" is not a service of {compose_file}"
-                )
 
     for key, raw in env.items():
         source = _mapping(raw, f"env.{key}")
@@ -332,20 +266,6 @@ def _unused_key(root: Path) -> None:
     file = root / "docker-compose.yml"
     text = file.read_text(encoding="utf-8")
     file.write_text(text.replace("${POSTGRES_PASSWORD:?}", "fixed"), encoding="utf-8")
-
-
-def _test_service_unknown(root: Path) -> None:
-    file = root / PRIMER_YAML
-    text = file.read_text(encoding="utf-8")
-    file.write_text(
-        text.replace("services: [db]", "services: [postgres]", 1), encoding="utf-8"
-    )
-
-
-def _app_unknown(root: Path) -> None:
-    file = root / PRIMER_YAML
-    text = file.read_text(encoding="utf-8")
-    file.write_text(text.replace("service: app,", "service: api,", 1), encoding="utf-8")
 
 
 def _setting_without_variable(root: Path) -> None:
@@ -415,27 +335,6 @@ def _prosody_variable(variable: str, value: str) -> Callable[[Path], None]:
     return plant
 
 
-def _port_declared_only(root: Path) -> None:
-    file = root / PRIMER_YAML
-    text = file.read_text(encoding="utf-8")
-    file.write_text(
-        text.replace(
-            "    - { proto: tcp, port: 3478 }\n",
-            "    - { proto: tcp, port: 3478 }\n    - { proto: tcp, port: 3479 }\n",
-            1,
-        ),
-        encoding="utf-8",
-    )
-
-
-def _port_published_only(root: Path) -> None:
-    file = root / PRIMER_YAML
-    text = file.read_text(encoding="utf-8")
-    file.write_text(
-        text.replace("    - { proto: udp, port: 49199 }\n", "", 1), encoding="utf-8"
-    )
-
-
 def _token_constant(root: Path) -> None:
     file = root / ENTRY_MODULE
     text = file.read_text(encoding="utf-8")
@@ -448,8 +347,6 @@ def _token_constant(root: Path) -> None:
 # planted defect -> the change that plants it in a copy; each must be refused.
 DEFECTS: dict[str, Callable[[Path], None]] = {
     "a key of env no compose file uses": _unused_key,
-    "test.services naming no service": _test_service_unknown,
-    "app.service naming no service": _app_unknown,
     "a required setting no one sets": _setting_without_variable,
     "a secret file no code reads": _secret_file_unread,
     "the code reads a secret file at another path": _secret_file_other_path,
@@ -462,8 +359,6 @@ DEFECTS: dict[str, Callable[[Path], None]] = {
         "JWT_APP_SECRET", "${TURN_SECRET:?}"
     ),
     "the token's constant differs": _token_constant,
-    "a port declared, published by no service": _port_declared_only,
-    "a port published, not declared": _port_published_only,
 }
 
 # planted clean change -> the change; each must pass.

@@ -12,6 +12,7 @@ STACK_ENV = {
     "JVB_AUTH_PASSWORD": "probe-jvb-password",
     "TURN_SECRET": "probe-turn-secret",
     "MEET_PUBLIC_IP": "192.0.2.10",
+    "MEET_PROSODY_SECRET": "probe-prosody-secret-of-thirty-two-chars",
 }
 
 
