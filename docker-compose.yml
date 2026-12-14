@@ -115,8 +115,13 @@ services:
       ENABLE_RECORDING: "0"
       ENABLE_TRANSCRIPTIONS: "0"
       JICOFO_AUTH_PASSWORD: ${JICOFO_AUTH_PASSWORD:?}
-      # no "first in is the moderator": the role comes from the token only
-      # (FIX of DM-179; jicofo.conf:168-170 of the image)
+      # The moderator comes from the token alone (FIX 2 of DM-179). jicofo's
+      # own login off: with it on, jicofo takes AuthenticationRoleManager,
+      # which makes every participant with a token an owner
+      # (JitsiMeetConferenceImpl.java:666-677, jicofo 1233); auto owner off
+      # too, the branch that is alive without the login. Entry by token only
+      # is prosody's (ENABLE_AUTH, AUTH_TYPE, JWT_ALLOW_EMPTY above).
+      JICOFO_ENABLE_AUTH: "0"
       ENABLE_AUTO_OWNER: "0"
       # the REST of jicofo answers its health, inside the stack only; the
       # route /about/health exists only with jicofo's own health checks on

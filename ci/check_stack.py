@@ -388,6 +388,8 @@ def check(folder: Path) -> int:
     problems += found
     if not found:
         print(f"prosody: {len(MODULES)} modules are those of jitsi-meet c5bf994")
+    jicofo = run(compose(folder, "logs", "--no-color", "jicofo"), capture=True)
+    problems += jicofo_login_problems(jicofo)
     log = run(compose(folder, "logs", "--no-color", "prosody"), capture=True)
     found = loaded_problems(log)
     problems += found
@@ -438,6 +440,49 @@ def entry_roles(nick: str, answer: ET.Element) -> tuple[str, str]:
     return affiliation, role
 
 
+# jicofo's own login is off (FIX 2 of DM-179): it writes the second line
+# (JicofoServices.kt:209, jicofo 1233), never the first (:193).
+JICOFO_LOGIN_ON = "Starting authentication service"
+JICOFO_LOGIN_OFF = "Authentication service disabled."
+JINGLE = "urn:xmpp:jingle:1"
+# Without jicofo's signal that it went through a participant, its roles are
+# watched this long: the run of 14.12 saw jicofo reach a participant ~15 s
+# after its entry (03:42:54 -> 03:43:09).
+WATCH_S = 40.0
+
+
+def jicofo_login_problems(log: str) -> list[str]:
+    """jicofo's own login: the line of it off is there, of it on is not."""
+    problems = []
+    if JICOFO_LOGIN_ON in log:
+        problems.append("jicofo: its own login is on")
+    if JICOFO_LOGIN_OFF not in log:
+        problems.append("jicofo: no line of its login off")
+    return problems
+
+
+def is_session_initiate(element: ET.Element) -> bool:
+    """jicofo inviting a participant to the conference: it went through it."""
+    jingle = element.find(f"{{{JINGLE}}}jingle")
+    return (
+        element.tag == f"{{{XMPP_CLIENT}}}iq"
+        and element.get("type") == "set"
+        and jingle is not None
+        and jingle.get("action") == "session-initiate"
+    )
+
+
+def participant_problems(roles: list[tuple[str, str, str]]) -> list[str]:
+    """Every role a participant was given: never a moderator; seen at all."""
+    if not roles:
+        return ["a participant: no presence of it seen"]
+    return [
+        f"a participant was made {role} ({affiliation})"
+        for _, affiliation, role in roles
+        if role == "moderator" or affiliation in ("owner", "admin")
+    ]
+
+
 def loaded_problems(log: str) -> list[str]:
     """The modules of LOADED whose line of loading is not in prosody's log."""
     return [
@@ -457,6 +502,7 @@ class Xmpp:
         self.rid = secrets.randbelow(10**9) + 10**6
         self.sid = ""
         self.inbox: list[ET.Element] = []
+        self.answered: set[str] = set()
 
     def _post(self, attrs: str, payload: str = "") -> list[ET.Element]:
         self.rid += 1
@@ -539,6 +585,44 @@ class Xmpp:
             f"<presence xmlns='{XMPP_CLIENT}' type='unavailable'"
             f" to='{room}@{MUC}/{nick}'/>"
         )
+
+    def answer_sets(self) -> None:
+        """A result to every IQ set the client got (jicofo's Jingle among
+        them): a client that does not answer is dropped."""
+        for element in self.inbox:
+            if (
+                element.tag == f"{{{XMPP_CLIENT}}}iq"
+                and element.get("type") == "set"
+                and element.get("id") not in self.answered
+            ):
+                self.answered.add(element.get("id") or "")
+                self.send(
+                    f"<iq xmlns='{XMPP_CLIENT}' type='result'"
+                    f" id='{element.get('id')}' to='{element.get('from')}'/>"
+                )
+
+    def watch(self, nick: str) -> tuple[bool, list[tuple[str, str, str]]]:
+        """The roles the room gives ``nick``, until jicofo invites it -- and
+        2 s more -- or WATCH_S without that; whether the invite came."""
+        started = time.monotonic()
+        invited_at: float | None = None
+        while True:
+            self.send()
+            self.answer_sets()
+            if invited_at is None and any(is_session_initiate(e) for e in self.inbox):
+                invited_at = time.monotonic()
+            now = time.monotonic()
+            if invited_at is not None and now >= invited_at + 2:
+                break
+            if now >= started + WATCH_S:
+                break
+        roles = [
+            own_presence(e)
+            for e in self.inbox
+            if e.tag == f"{{{XMPP_CLIENT}}}presence"
+            and (e.get("from") or "").endswith(f"/{nick}")
+        ]
+        return invited_at is not None, roles
 
     def end_conference(self) -> None:
         self.send(
@@ -627,21 +711,28 @@ def chain(folder: Path) -> list[str]:
     left = _feed_until(key, movement("left"), "left of the host")
     print(f"prosody -> app: entered {entered['event_id']}, left {left['event_id']}")
 
-    token, room = entry("host")
-    second = Xmpp(token, room)
-    second.open()
-    conference(second, room, "c2")
-    roles = second.join(room, "ci2")
-    if roles != ("owner", "moderator"):
-        problems.append(f"the host in by the token is {roles}, not owner, moderator")
-
+    # The participant first and alone: nobody may make it an owner, not as
+    # "the first in", not as one who logged in to jicofo (FIX 2).
     token, room = entry("participant")
     third = Xmpp(token, room)
     third.open()
-    conference(third, room, "c3")
-    roles = third.join(room, "ci3")
+    conference(third, room, "c2")
+    roles = third.join(room, "ci2")
     if roles[1] != "participant":
-        problems.append(f"a participant in by the token is {roles}, no participant")
+        problems.append(f"a participant first in is {roles}, no participant")
+
+    token, room = entry("host")
+    second = Xmpp(token, room)
+    second.open()
+    conference(second, room, "c3")
+    roles = second.join(room, "ci3")
+    if roles != ("owner", "moderator"):
+        problems.append(f"the host in by the token is {roles}, not owner, moderator")
+
+    invited, seen = third.watch("ci2")
+    how = "to jicofo's invite" if invited else f"{WATCH_S:.0f} s, no invite"
+    print(f"prosody: the participant watched {how}, {len(seen)} presences")
+    problems += participant_problems(seen)
     third.end_conference()
     time.sleep(5)
     if _api(key, "GET", f"/v1/meetings/{meeting_id}").get("closed_at") is not None:
@@ -779,6 +870,43 @@ def selftest() -> int:
     }.items():
         if not loaded_problems(log):
             wrong.append(f"a log with {name}")
+    off = f"Jicofo 2026-12-14 INFO: [1] JicofoServices.<init>#209: {JICOFO_LOGIN_OFF}\n"
+    on = (
+        f"Jicofo 2026-12-14 INFO: [1] JicofoServices.<init>#193: {JICOFO_LOGIN_ON} with"
+    )
+    if jicofo_login_problems(off):
+        wrong.append("jicofo with its login off")
+    for name, log in {
+        "its login on": on,
+        "both lines": off + on,
+        "no line": "",
+    }.items():
+        if not jicofo_login_problems(log):
+            wrong.append(f"jicofo with {name}")
+    invite = (
+        f"<iq xmlns='{XMPP_CLIENT}' type='set' id='j1'>"
+        f"<jingle xmlns='{JINGLE}' action='session-initiate'/></iq>"
+    )
+    not_invites = [
+        invite.replace("session-initiate", "session-terminate"),
+        invite.replace("type='set'", "type='result'"),
+        f"<iq xmlns='{XMPP_CLIENT}' type='set' id='j2'/>",
+    ]
+    if not is_session_initiate(ET.fromstring(invite)):  # noqa: S314 -- our text
+        wrong.append("jicofo's invite")
+    for raw in not_invites:
+        if is_session_initiate(ET.fromstring(raw)):  # noqa: S314 -- our text
+            wrong.append(f"no invite taken for one: {raw[:60]}")
+    plain = [("available", "none", "participant")] * 2
+    if participant_problems(plain):
+        wrong.append("a participant who stays one")
+    for name, given in {
+        "made a moderator later": [*plain, ("available", "none", "moderator")],
+        "made an owner": [*plain, ("available", "owner", "participant")],
+        "never seen": [],
+    }.items():
+        if not participant_problems(given):
+            wrong.append(f"a participant {name}")
     commit = "0" * 40
     built = build_command(Path("stack"), commit)
     for name, value in (("PRIMER_RELEASE", CI_RELEASE), ("PRIMER_COMMIT", commit)):
