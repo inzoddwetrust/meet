@@ -388,6 +388,11 @@ def check(folder: Path) -> int:
     problems += found
     if not found:
         print(f"prosody: {len(MODULES)} modules are those of jitsi-meet c5bf994")
+    log = run(compose(folder, "logs", "--no-color", "prosody"), capture=True)
+    found = loaded_problems(log)
+    problems += found
+    if not found:
+        print(f"prosody: {', '.join(LOADED)} loaded")
     problems += chain(folder)
     for problem in problems:
         print(problem, file=sys.stderr)
@@ -401,6 +406,45 @@ MUC = f"muc.{JWT_XMPP_DOMAIN}"
 FOCUS = f"focus.{JWT_XMPP_DOMAIN}"
 END_CONFERENCE = f"endconference.{JWT_XMPP_DOMAIN}"
 XMPP_WAIT_S = 30.0
+MUC_USER = "http://jabber.org/protocol/muc#user"
+# The modules prosody must have loaded, by the lines they write when they are
+# (mod_token_affiliation at token_affiliation_log_level = "info"; mod_meet):
+# a file in the image is not a module loaded (FIX of DM-179).
+LOADED = {
+    "meet": re.compile(r"muc\.meet\.jitsi:meet\s+info\s+loaded"),
+    "token_affiliation": re.compile(
+        r"muc\.meet\.jitsi:token_affiliation\s+info\s+loaded"
+    ),
+}
+
+
+def own_presence(element: ET.Element) -> tuple[str, str, str]:
+    """(type, affiliation, role) of a presence the room sent about oneself."""
+    item = element.find(f"{{{MUC_USER}}}x/{{{MUC_USER}}}item")
+    return (
+        element.get("type") or "available",
+        "" if item is None else item.get("affiliation") or "",
+        "" if item is None else item.get("role") or "",
+    )
+
+
+def entry_roles(nick: str, answer: ET.Element) -> tuple[str, str]:
+    """(affiliation, role) of an entry; a presence of type error is a
+    refusal, never an entry."""
+    kind, affiliation, role = own_presence(answer)
+    if kind == "error":
+        refusal = ET.tostring(answer)[:300]
+        raise SystemExit(f"XMPP: the room refused {nick}: {refusal!r}")
+    return affiliation, role
+
+
+def loaded_problems(log: str) -> list[str]:
+    """The modules of LOADED whose line of loading is not in prosody's log."""
+    return [
+        f"prosody: module {name} not loaded"
+        for name, line in LOADED.items()
+        if not line.search(log)
+    ]
 
 
 class Xmpp:
@@ -475,17 +519,20 @@ class Xmpp:
             lambda e: e.tag == f"{{{XMPP_CLIENT}}}iq" and e.get("id") == iq_id
         )
 
-    def join(self, room: str, nick: str) -> None:
+    def join(self, room: str, nick: str) -> tuple[str, str]:
+        """In the room; (affiliation, role) the room gave. A presence of type
+        error from the same address is a refusal, never an entry."""
         self.send(
             f"<presence xmlns='{XMPP_CLIENT}' to='{room}@{MUC}/{nick}'>"
             "<x xmlns='http://jabber.org/protocol/muc'/></presence>"
         )
-        self.wait(
+        answer = self.wait(
             lambda e: (
                 e.tag == f"{{{XMPP_CLIENT}}}presence"
                 and (e.get("from") or "").endswith(f"/{nick}")
             )
         )
+        return entry_roles(nick, answer)
 
     def leave(self, room: str, nick: str) -> None:
         self.send(
@@ -516,7 +563,7 @@ def _api(key: str, method: str, path: str, body: object = None) -> dict[str, obj
 
 
 def _feed_until(
-    key: str, wanted: Callable[[dict[str, object]], bool]
+    key: str, wanted: Callable[[dict[str, object]], bool], what: str
 ) -> dict[str, object]:
     deadline = time.monotonic() + XMPP_WAIT_S
     while time.monotonic() < deadline:
@@ -527,7 +574,7 @@ def _feed_until(
             if wanted(event):
                 return event  # type: ignore[no-any-return]
         time.sleep(0.5)
-    raise SystemExit("the feed: the event did not come in time")
+    raise SystemExit(f"the feed: {what} did not come in time")
 
 
 def chain(folder: Path) -> list[str]:
@@ -543,12 +590,16 @@ def chain(folder: Path) -> list[str]:
     meeting_id = str(meeting["id"])
     host = "ci-host"
 
-    def entry() -> tuple[str, str]:
+    def entry(role: str) -> tuple[str, str]:
         given = _api(
             key,
             "POST",
             f"/v1/meetings/{meeting_id}/entries",
-            {"participant_id": host, "role": "host", "display_name": "ci"},
+            {
+                "participant_id": host if role == "host" else "ci-participant",
+                "role": role,
+                "display_name": "ci",
+            },
         )
         return str(given["token"]), str(given["room"])
 
@@ -559,33 +610,56 @@ def chain(folder: Path) -> list[str]:
             and e.get("participant_id") == host
         )
 
-    token, room = entry()
+    def conference(xmpp: Xmpp, room: str, iq_id: str) -> None:
+        answer = xmpp.conference(room, iq_id)
+        if answer.get("type") != "result":
+            kind = answer.get("type")
+            raise SystemExit(f"prosody: the conference IQ {iq_id} was answered {kind}")
+
+    problems: list[str] = []
+    token, room = entry("host")
     first = Xmpp(token, room)
     first.open()
-    answer = first.conference(room, "c1")
-    if answer.get("type") != "result":
-        return [f"prosody: the conference IQ was answered {answer.get('type')}"]
+    conference(first, room, "c1")
     first.join(room, "ci1")
-    entered = _feed_until(key, movement("entered"))
+    entered = _feed_until(key, movement("entered"), "entered of the host")
     first.leave(room, "ci1")
-    left = _feed_until(key, movement("left"))
+    left = _feed_until(key, movement("left"), "left of the host")
     print(f"prosody -> app: entered {entered['event_id']}, left {left['event_id']}")
 
-    token, room = entry()
+    token, room = entry("host")
     second = Xmpp(token, room)
     second.open()
-    second.conference(room, "c2")
-    second.join(room, "ci2")
+    conference(second, room, "c2")
+    roles = second.join(room, "ci2")
+    if roles != ("owner", "moderator"):
+        problems.append(f"the host in by the token is {roles}, not owner, moderator")
+
+    token, room = entry("participant")
+    third = Xmpp(token, room)
+    third.open()
+    conference(third, room, "c3")
+    roles = third.join(room, "ci3")
+    if roles[1] != "participant":
+        problems.append(f"a participant in by the token is {roles}, no participant")
+    third.end_conference()
+    time.sleep(5)
+    if _api(key, "GET", f"/v1/meetings/{meeting_id}").get("closed_at") is not None:
+        problems.append("<end_conference/> of a participant closed the meeting")
+    else:
+        print("prosody: <end_conference/> of a participant closed nothing")
+
     second.end_conference()
     closed = _feed_until(
-        key, lambda e: e.get("meeting_id") == meeting_id and e.get("kind") == "closed"
+        key,
+        lambda e: e.get("meeting_id") == meeting_id and e.get("kind") == "closed",
+        "closed after <end_conference/> of the host",
     )
     read = _api(key, "GET", f"/v1/meetings/{meeting_id}")
-    problems = []
     if closed.get("closed_by") != "host" or read.get("closed_by") != "host":
         problems.append(f"the end by the host closed by {closed.get('closed_by')}")
     else:
-        print("prosody -> app: <end_conference/> closed the meeting by host")
+        print("prosody -> app: <end_conference/> of the host closed it by host")
     return problems
 
 
@@ -666,6 +740,45 @@ def selftest() -> int:
     for name, text in taken.items():
         if client_problems(text):
             wrong.append(f"the client with {name}")
+    muc = f"xmlns='{XMPP_CLIENT}' from='r@{MUC}/n'"
+    item = f"<x xmlns='{MUC_USER}'><item affiliation='{{}}' role='{{}}'/></x>"
+    presences = {
+        ("available", "owner", "moderator"): f"<presence {muc}>"
+        + item.format("owner", "moderator")
+        + "</presence>",
+        ("available", "none", "participant"): f"<presence {muc}>"
+        + item.format("none", "participant")
+        + "</presence>",
+        (
+            "error",
+            "",
+            "",
+        ): f"<presence {muc} type='error'><error type='auth'/></presence>",
+    }
+    for roles, raw in presences.items():
+        if own_presence(ET.fromstring(raw)) != roles:  # noqa: S314 -- our own text
+            wrong.append(f"a presence of {roles}")
+    both = (
+        "muc.meet.jitsi:meet                 info\tloaded\n"
+        "muc.meet.jitsi:token_affiliation    info\tloaded\n"
+    )
+    try:
+        entry_roles("n", ET.fromstring(presences[("error", "", "")]))  # noqa: S314
+        wrong.append("a refused entry taken as an entry")
+    except SystemExit:
+        pass
+    if loaded_problems(both):
+        wrong.append("the modules loaded")
+    for name, log in {
+        "no module loaded": "",
+        "token_affiliation not loaded": both.splitlines()[0],
+        "token_affiliation at debug": both.replace(
+            "affiliation    info", "affiliation    debug"
+        ),
+        "meet at debug": both.replace("meet                 info", "meet  debug"),
+    }.items():
+        if not loaded_problems(log):
+            wrong.append(f"a log with {name}")
     commit = "0" * 40
     built = build_command(Path("stack"), commit)
     for name, value in (("PRIMER_RELEASE", CI_RELEASE), ("PRIMER_COMMIT", commit)):

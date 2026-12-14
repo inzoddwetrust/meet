@@ -548,3 +548,61 @@ def test_the_public_route_api_opens_only_v1() -> None:
     api = primer["host"]["routes"]["api"]
     assert api == {"to": "app:8000", "only": True, "paths": {"/v1/": {}}}
     assert not any(path.startswith("/internal") for path in api["paths"])
+
+
+# -- FIX of DM-179 ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "reasons", [(None, TERMINATED), (TERMINATED, None), (TERMINATED, TERMINATED)]
+)
+def test_a_main_room_destroyed_twice_closes_by_its_terminated_end_only(
+    client: TestClient,
+    inside: dict[str, str],
+    migrated_db: str,
+    reasons: tuple[str | None, str | None],
+) -> None:
+    """Added by the FIX: prosody may tell the end of one room twice, without a
+    reason (the clean-up of an empty room) and with one, in either order. The
+    host's end closes the meeting whichever comes first; the empty one never
+    does; the closing is one event."""
+    made = a_meeting(migrated_db)
+    for reason in reasons:
+        assert destroyed(client, inside, made.room_id, reason).status_code == 200  # type: ignore[attr-defined]
+    assert (
+        count(migrated_db, "SELECT count(*) FROM meetings WHERE closed_by = 'host'")
+        == 1
+    )
+    assert count(migrated_db, "SELECT count(*) FROM events WHERE kind = 'closed'") == 1
+
+
+def test_a_destroyed_room_is_one_info_line(
+    client: TestClient,
+    inside: dict[str, str],
+    migrated_db: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Added by the FIX: which room, Jitsi's reason, whether it closed --
+    what the report of a red stack job lacked; no secret in it."""
+    made = a_meeting(migrated_db)
+    with caplog.at_level(logging.INFO, logger="app.internal"):
+        destroyed(client, inside, made.room_id, None)
+        destroyed(client, inside, made.room_id, TERMINATED)
+    lines = [
+        r for r in caplog.records if getattr(r, "event", "") == "prosody.room_destroyed"
+    ]
+    assert [r.ctx for r in lines] == [  # type: ignore[attr-defined]
+        {
+            "room": str(made.room_id),
+            "reason": None,
+            "main_room": True,
+            "closed_by": None,
+        },
+        {
+            "room": str(made.room_id),
+            "reason": TERMINATED,
+            "main_room": True,
+            "closed_by": "host",
+        },
+    ]
+    assert all(inside["X-Meet-Prosody"] not in repr(r.__dict__) for r in lines)

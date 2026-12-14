@@ -202,3 +202,6 @@ end
 
 hook_on(module);
 hook_on(module:context(breakout_host));
+
+-- the stack job reads this line: the module is loaded, not only present
+module:log("info", "loaded");

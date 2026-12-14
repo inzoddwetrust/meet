@@ -227,6 +227,21 @@ async def destroyed(_: Prosody, request: Request) -> JSONResponse:
     if room is None:
         return _invalid_room(body.room)
     meeting = await room_destroyed(_engine(request), room, body.reason, body.at)
+    # Which room, the reason Jitsi gave, whether the meeting is closed now
+    # (FIX of DM-179): no person and no secret in it.
+    logger.info(
+        "prosody destroyed room %s",
+        room,
+        extra={
+            "event": "prosody.room_destroyed",
+            "ctx": {
+                "room": str(room),
+                "reason": body.reason,
+                "main_room": meeting is not None,
+                "closed_by": None if meeting is None else meeting.closed_by,
+            },
+        },
+    )
     return JSONResponse(
         {
             "closed_at": None

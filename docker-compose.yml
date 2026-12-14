@@ -81,8 +81,11 @@ services:
       # secret is put in by compose, never written in the repository.
       PROSODY_RESERVATION_ENABLED: "true"
       PROSODY_RESERVATION_REST_BASE_URL: http://app:8000/internal/prosody
-      XMPP_MUC_MODULES: meet
-      GLOBAL_CONFIG: 'reservations_api_headers = { ["X-Meet-Prosody"] = "${MEET_PROSODY_SECRET:?}" }\nmeet_api = "http://app:8000/internal/prosody"\nmeet_api_secret = "${MEET_PROSODY_SECRET:?}"\nmeet_breakout_muc = "breakout.meet.jitsi"'
+      # meet's module, and the moderator role from the token alone:
+      # mod_token_affiliation makes context.user.moderator an owner at join
+      # (FIX of DM-179: it was not loaded, the token's flag did nothing)
+      XMPP_MUC_MODULES: meet,token_affiliation
+      GLOBAL_CONFIG: 'reservations_api_headers = { ["X-Meet-Prosody"] = "${MEET_PROSODY_SECRET:?}" }\nmeet_api = "http://app:8000/internal/prosody"\nmeet_api_secret = "${MEET_PROSODY_SECRET:?}"\nmeet_breakout_muc = "breakout.meet.jitsi"\ntoken_affiliation_log_level = "info"'
       TZ: UTC
     volumes:
       - prosody-config:/config
@@ -112,6 +115,9 @@ services:
       ENABLE_RECORDING: "0"
       ENABLE_TRANSCRIPTIONS: "0"
       JICOFO_AUTH_PASSWORD: ${JICOFO_AUTH_PASSWORD:?}
+      # no "first in is the moderator": the role comes from the token only
+      # (FIX of DM-179; jicofo.conf:168-170 of the image)
+      ENABLE_AUTO_OWNER: "0"
       # the REST of jicofo answers its health, inside the stack only; the
       # route /about/health exists only with jicofo's own health checks on
       # (jicofo 1233: health.enabled is false by default)
