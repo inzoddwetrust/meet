@@ -50,7 +50,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import Settings
 from app.consumers import Consumers
-from app.entry_token import entry_token
+from app.entry_token import (
+    JWT_XMPP_DOMAIN,
+    STUN_PORT,
+    XMPP_MUC_DOMAIN,
+    entry_token,
+)
 from app.store import (
     START,
     CreationKeyReused,
@@ -176,10 +181,40 @@ class EntryBody(BaseModel):
 
 @dataclass(frozen=True)
 class EntrySigning:
-    """What the app signs entries with and sends clients to."""
+    """What the app signs entries with and what a client connects by
+    (DM-297): the address of the signalling without its room, BOSH
+    (``https://<host>/http-bind``), the XMPP domain, the domain of the rooms
+    and the STUN of the stack -- the host in lower case in both addresses
+    (DNS does not tell case apart, a comparison of strings does)."""
 
     secret: str
-    service_url: str
+    bosh_url: str
+    xmpp_domain: str
+    muc_domain: str
+    stun_urls: tuple[str, ...]
+
+    @classmethod
+    def of(cls, settings: Settings) -> "EntrySigning":
+        host = settings.public_host.lower()
+        return cls(
+            secret=settings.jwt_secret.get_secret_value(),
+            bosh_url=f"https://{host}/http-bind",
+            xmpp_domain=JWT_XMPP_DOMAIN,
+            muc_domain=XMPP_MUC_DOMAIN,
+            stun_urls=(f"stun:{host}:{STUN_PORT}",),
+        )
+
+    def connection(self, room: str) -> dict[str, object]:
+        """The fields of an entry a client connects by, for ``room``: the
+        address already with ``?room=``, which prosody needs to take "end for
+        everyone" and the commands of breakout rooms, and which the client
+        library does not add (it adds ``&token=`` itself)."""
+        return {
+            "service_url": f"{self.bosh_url}?room={room}",
+            "xmpp_domain": self.xmpp_domain,
+            "muc_domain": self.muc_domain,
+            "stun_urls": list(self.stun_urls),
+        }
 
 
 def meeting_json(meeting: Meeting) -> dict[str, object]:
@@ -346,8 +381,8 @@ async def enter(
         {
             "token": token,
             "expires_at": instant(expires),
-            "service_url": signing.service_url,
             "room": str(room),
+            **signing.connection(str(room)),
         },
         status_code=201,
     )
@@ -520,10 +555,7 @@ def install_api(app: FastAPI, engine: AsyncEngine, settings: Settings) -> None:
     """Mount API v1 on ``app`` with its engine, what it signs entries with
     and its error bodies."""
     app.state.engine = engine
-    app.state.entry_signing = EntrySigning(
-        secret=settings.jwt_secret.get_secret_value(),
-        service_url=f"https://{settings.public_host}/http-bind",
-    )
+    app.state.entry_signing = EntrySigning.of(settings)
     app.include_router(router)
     app.add_exception_handler(RefusalError, _refused)
     app.add_exception_handler(RequestValidationError, _invalid)

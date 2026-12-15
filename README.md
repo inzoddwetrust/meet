@@ -28,7 +28,11 @@ each with a safe default of meet. The deploy machine of Primer installs it from
   `/http-bind`, unbuffered, read for 150 s) and `api` (the app, only `/v1/` opened: `only: true`); the ports
   of the video bridge (10000/udp) and of TURN (3478 udp and tcp, relay
   49160--49199/udp). Entry is by the app's token only: no guests, no empty
-  token; signalling is BOSH, no WebSocket. prosody asks the app before it
+  token; signalling is BOSH, no WebSocket. An entry gives the client what it
+  connects by: the address of the signalling with its room
+  (`https://<meet>/http-bind?room=<room>`), the XMPP domain, the domain of
+  the rooms and the stack's STUN (coturn, `stun:<meet>:3478`) -- the
+  constants of `backend/app/entry_token.py`. prosody asks the app before it
   makes a conference (`mod_reservations`) and tells it who enters and leaves
   each room and when a room is destroyed (meet's own module
   `prosody/mod_meet.lua`, mounted read-only) -- on the app's internal path
@@ -47,16 +51,18 @@ each with a safe default of meet. The deploy machine of Primer installs it from
   `check_image_pins.py` (every image pinned by tag and digest),
   `check_consumer_words.py` (no word of a consumer of meet anywhere in the
   repository), `check_config.py` (`primer.yaml`, compose, the app's
-  settings, the paths of its secret files and prosody's token settings
-  agree), `check_stack.py` (the stack with Jitsi, up: run by CI, needs a
-  docker daemon; its `--selftest` runs anywhere).
+  settings, the paths of its secret files, prosody's token settings and the
+  domains and STUN port an entry gives agree), `check_stack.py` (the stack
+  with Jitsi, up: run by CI, needs a docker daemon; its `--selftest` runs
+  anywhere).
 
 CI (`.github/workflows/ci.yml`) runs five jobs: backend (ruff, mypy, pytest
 against Postgres), checks of the repository, the stack with Jitsi (up with
 throwaway values, healthy; prosody takes the app's token and refuses none and
 another secret's; its modules are those of the release; a host in by the token
-over BOSH -- entered, left, and the end for everyone -- read back from the
-feed; stopped and up again),
+over BOSH, connected by what its entry gives -- entered, left, and the end
+for everyone -- read back from the feed; coturn answers STUN on the port the
+entry gives; stopped and up again),
 image (the pins resolve, the probes) and `pridem check` of the repository at
 the machine's release `v0.1.25`.
 

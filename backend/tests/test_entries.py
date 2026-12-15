@@ -31,7 +31,7 @@ from app.database import make_engine
 from app.entry_token import ENTRY_TOKEN_TTL_S
 from app.main import create_app
 from app.store import MeetingParams, create_meeting, record_event
-from tests.conftest import PUBLIC_HOST, client_for, new_key
+from tests.conftest import PUBLIC_HOST, client_for, new_key, settings_env
 from tests.test_store import count, lock_meeting
 
 ALPHA, BETA = "alpha", "beta"
@@ -172,21 +172,45 @@ def moved(
 
 
 @pytest.mark.parametrize("role", ["host", "participant"])
-def test_an_entry_is_201_with_four_fields_and_a_token_prosody_reads(
+def test_an_entry_is_201_with_what_a_client_connects_by(
     client: TestClient,
     alpha: dict[str, str],
     settings: Settings,
     migrated_db: str,
     role: str,
 ) -> None:
+    """The token, and everything a client library connects to the stack by
+    from another page (DM-297): the address of the signalling already with
+    its room, the XMPP domain, the domain of the rooms, the stack's STUN.
+
+    Replaces ``test_an_entry_is_201_with_four_fields_and_a_token_prosody_
+    reads`` (DM-176), made false by DM-297: the answer has seven fields, and
+    ``service_url`` carries ``?room=`` -- without it prosody drops "end for
+    everyone" and the commands of breakout rooms, and the library does not
+    add it. The values are written out, not read from the constants: a
+    constant changed alone must turn this red."""
     made = meeting(client, alpha)
     before = datetime.now(UTC).replace(microsecond=0)
     response = entry(client, alpha, made["id"], role=role)
     assert response.status_code == 201
     answer = response.json()
-    assert set(answer) == {"token", "expires_at", "service_url", "room"}
-    assert answer["service_url"] == f"https://{PUBLIC_HOST}/http-bind"
-    assert answer["room"] == made["main_room_id"]
+    room = made["main_room_id"]
+    assert {k: v for k, v in answer.items() if k not in ("token", "expires_at")} == {
+        "room": room,
+        "service_url": f"https://{PUBLIC_HOST}/http-bind?room={room}",
+        "xmpp_domain": "meet.jitsi",
+        "muc_domain": "muc.meet.jitsi",
+        "stun_urls": [f"stun:{PUBLIC_HOST}:3478"],
+    }
+    assert set(answer) == {
+        "token",
+        "expires_at",
+        "room",
+        "service_url",
+        "xmpp_domain",
+        "muc_domain",
+        "stun_urls",
+    }
     header, claims = decoded(answer["token"], settings.jwt_secret.get_secret_value())
     assert header == {"alg": "HS256", "typ": "JWT"}
     user: dict[str, object] = {"id": "p-1", "name": NAME}
@@ -205,6 +229,36 @@ def test_an_entry_is_201_with_four_fields_and_a_token_prosody_reads(
     assert answer["expires_at"] == instant(datetime.fromtimestamp(claims["exp"], UTC))
     assert answer["expires_at"].endswith("Z")
     assert participants(migrated_db) == 1
+
+
+@pytest.mark.parametrize("given", ["meet.test", "MEET.TEST", "Meet.Test"])
+def test_the_host_in_the_addresses_is_lower_case(
+    migrated_db: str, keys: Keys, given: str
+) -> None:
+    """DM-297: the host of meet's domain as the passport gives it, in any
+    case, comes in the address of the signalling and of STUN in lower case
+    -- DNS does not tell case apart, a client comparing strings does."""
+    settings = Settings.model_validate({**settings_env(), "MEET_PUBLIC_HOST": given})
+    headers = {"Authorization": f"Bearer {keys.alpha}"}
+    for client in client_for(create_app(settings, migrated_db, keys.file)):
+        made = meeting(client, headers)
+        answer = entry(client, headers, made["id"]).json()
+        room = made["main_room_id"]
+        assert answer["service_url"] == f"https://meet.test/http-bind?room={room}"
+        assert answer["stun_urls"] == ["stun:meet.test:3478"]
+
+
+def test_the_room_is_lower_case_in_the_answer_and_its_address(
+    client: TestClient, alpha: dict[str, str]
+) -> None:
+    """DM-297: lib-jitsi-meet refuses a conference whose name is not in lower
+    case (``JitsiConference.ts:423``); the room of an entry and its
+    ``?room=`` are the main room's id as a UUID writes it, in lower case."""
+    made = meeting(client, alpha)
+    answer = entry(client, alpha, made["id"], role="host").json()
+    room = answer["room"]
+    assert room == str(UUID(made["main_room_id"])) == room.lower()
+    assert answer["service_url"].endswith(f"?room={room}")
 
 
 def test_a_token_does_not_verify_under_another_key(
@@ -387,10 +441,19 @@ def test_another_role_is_409_role_mismatch_with_the_role_it_has(
 def test_an_entry_again_with_the_same_role_is_201_and_one_participant(
     client: TestClient, alpha: dict[str, str], migrated_db: str
 ) -> None:
+    """Changed by DM-297: the second entry gives the same fields to connect
+    by as the first, its room in the address."""
     made = meeting(client, alpha)
+    answers = []
     for _ in range(2):
-        assert entry(client, alpha, made["id"]).status_code == 201
+        response = entry(client, alpha, made["id"])
+        assert response.status_code == 201
+        answers.append(response.json())
     assert participants(migrated_db) == 1
+    connects = ("room", "service_url", "xmpp_domain", "muc_domain", "stun_urls")
+    first, second = ({k: a[k] for k in connects} for a in answers)
+    assert first == second
+    assert first["service_url"].endswith(f"?room={made['main_room_id']}")
 
 
 # -- entry times ---------------------------------------------------------------------

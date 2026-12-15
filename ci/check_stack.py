@@ -24,7 +24,14 @@
   refuse, run on the live stack every time;
 * the prosody modules meet relies on are those of ``jitsi-meet`` at the tag
   ``stable/jitsi-meet_11509`` (``c5bf994``): the image installs its plugins
-  from the release's package, and this proves which.
+  from the release's package, and this proves which;
+* a client connects by what ``/entries`` gives, as lib-jitsi-meet does
+  (DM-297): the address of the signalling with its ``?room=`` and
+  ``&token=``, the XMPP domain -- also ``hosts.domain`` of ``/config.js`` --
+  and the domain of the rooms of the answer; the chain prosody -> app
+  (DM-179) runs on them, and the end for everyone of the host closes the
+  meeting only with ``?room=`` in the address; coturn answers STUN Binding
+  on the port the answer gives.
 
 The values ``prepare`` writes are made at run time for this job only and are
 never printed. The stack's two ports the checks reach -- web and app on the
@@ -39,19 +46,26 @@ import http.client
 import json
 import re
 import secrets
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
-from app.entry_token import JWT_XMPP_DOMAIN, entry_token  # noqa: E402
+from app.entry_token import (  # noqa: E402
+    JWT_XMPP_DOMAIN,
+    XMPP_MUC_DOMAIN,
+    entry_token,
+)
 
 PROJECT = "meet-ci"
 FILES = ("docker-compose.yml", "ci/stack-override.yml")
@@ -345,6 +359,7 @@ def check(folder: Path) -> int:
     status, served = request(WEB, "GET", "/config.js")
     if status != 200:
         problems.append(f"web /config.js: HTTP {status}")
+        served = ""
     else:
         found = client_problems(served)
         problems += found
@@ -395,7 +410,7 @@ def check(folder: Path) -> int:
     problems += found
     if not found:
         print(f"prosody: {', '.join(LOADED)} loaded")
-    problems += chain(folder)
+    problems += chain(folder, served)
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0
@@ -404,19 +419,16 @@ def check(folder: Path) -> int:
 # -- the chain prosody -> app (DM-179) ----------------------------------------------
 
 XMPP_CLIENT = "jabber:client"
-MUC = f"muc.{JWT_XMPP_DOMAIN}"
-FOCUS = f"focus.{JWT_XMPP_DOMAIN}"
-END_CONFERENCE = f"endconference.{JWT_XMPP_DOMAIN}"
 XMPP_WAIT_S = 30.0
 MUC_USER = "http://jabber.org/protocol/muc#user"
 # The modules prosody must have loaded, by the lines they write when they are
 # (mod_token_affiliation at token_affiliation_log_level = "info"; mod_meet):
 # a file in the image is not a module loaded (FIX of DM-179).
+# The component is the stack's domain of rooms (DM-297: one place, the
+# constant of app/entry_token.py, which ci/check_config.py checks compose by).
 LOADED = {
-    "meet": re.compile(r"muc\.meet\.jitsi:meet\s+info\s+loaded"),
-    "token_affiliation": re.compile(
-        r"muc\.meet\.jitsi:token_affiliation\s+info\s+loaded"
-    ),
+    name: re.compile(rf"{re.escape(XMPP_MUC_DOMAIN)}:{name}\s+info\s+loaded")
+    for name in ("meet", "token_affiliation")
 }
 
 
@@ -492,13 +504,163 @@ def loaded_problems(log: str) -> list[str]:
     ]
 
 
-class Xmpp:
-    """A client of prosody over BOSH through web, stdlib only: the token and
-    the room in the address (``?token=&room=``, which ``mod_end_conference``
-    needs), SASL ``ANONYMOUS``, a resource bound."""
+# -- what an entry connects by (DM-297) -----------------------------------------
 
-    def __init__(self, token: str, room: str) -> None:
-        self.query = f"?token={quote(token)}&room={quote(room)}"
+BOSH_PATH = "/http-bind"
+# STUN Binding (RFC 5389) to coturn on the runner's published port, after
+# ``up --wait`` found every service healthy. UDP may lose a datagram: the
+# request is sent again with the same transaction id, a bounded number of
+# times; the first answer decides, no answer after the last try is a problem.
+STUN_ADDRESS = "127.0.0.1"
+STUN_ATTEMPTS = 5
+STUN_TIMEOUT_S = 2.0
+STUN_COOKIE = 0x2112A442
+BINDING_REQUEST = 0x0001
+BINDING_SUCCESS = 0x0101
+BINDING_ERROR = 0x0111
+XOR_MAPPED_ADDRESS = 0x0020
+
+
+def signalling_path(service_url: str) -> str:
+    """The path and query of ``service_url``: what web is asked at."""
+    parts = urlsplit(service_url)
+    return f"{parts.path}?{parts.query}" if parts.query else parts.path
+
+
+def with_token(address: str, token: str) -> str:
+    """``address`` with the token, as lib-jitsi-meet adds it: ``&token=`` to
+    an address with a query, ``?token=`` to one without."""
+    return f"{address}{'&' if '?' in address else '?'}token={quote(token)}"
+
+
+def _stun_url(host: str) -> re.Pattern[str]:
+    return re.compile(rf"stun:{re.escape(host.lower())}:([0-9]{{1,5}})")
+
+
+def connection_problems(given: dict[str, object], host: str) -> list[str]:
+    """What is wrong with the fields of an entry a client connects by, for a
+    stack at ``host``: the address -- ``https``, the host in lower case,
+    ``/http-bind``, the query exactly ``room=<room>``; the room in lower
+    case; both domains given; one STUN of the host. That the domains, the
+    address and the port are the stack's own is proved by connecting."""
+    problems: list[str] = []
+    room = given.get("room")
+    if not isinstance(room, str) or not room or room != room.lower():
+        problems.append(f"room {room!r} is not a name in lower case")
+    url = given.get("service_url")
+    parts = urlsplit(url if isinstance(url, str) else "")
+    expected = ("https", host.lower(), BOSH_PATH)
+    if (parts.scheme, parts.netloc, parts.path) != expected or parts.fragment:
+        problems.append(f"service_url {url!r} is not https://{host.lower()}/http-bind")
+    query = parse_qs(parts.query, keep_blank_values=True)
+    if query != {"room": [room]}:
+        problems.append(f"service_url {url!r} does not carry exactly ?room={room}")
+    for field in ("xmpp_domain", "muc_domain"):
+        value = given.get(field)
+        if not isinstance(value, str) or not value:
+            problems.append(f"{field} {value!r} is no domain")
+    if stun_port(given, host) is None:
+        urls = given.get("stun_urls")
+        problems.append(f"stun_urls {urls!r} is not one stun:{host.lower()}:<port>")
+    return problems
+
+
+def stun_port(given: dict[str, object], host: str) -> int | None:
+    """The port of the one STUN of ``host`` an entry gives, or ``None``."""
+    urls = given.get("stun_urls")
+    if not isinstance(urls, list) or len(urls) != 1 or not isinstance(urls[0], str):
+        return None
+    found = _stun_url(host).fullmatch(urls[0])
+    port = int(found.group(1)) if found else 0
+    return port if 0 < port < 65536 else None
+
+
+def client_domain_problems(text: str, domain: str) -> list[str]:
+    """``/config.js`` of web: its ``hosts.domain`` -- a literal in the
+    image's template whatever ``ENABLE_SUBDOMAINS`` is -- is the XMPP domain
+    an entry gives. ``hosts.muc`` and ``bosh`` are expressions there, not
+    read: the chain proves them by connecting."""
+    places = _assignments(LINE_COMMENT.sub("", text), "hosts.domain")
+    if not places:
+        return ["/config.js: config.hosts.domain is not set"]
+    given = places[-1][1]
+    if given is None:
+        return ["/config.js: config.hosts.domain is set in a form not read"]
+    if given.replace('"', "'") != f"'{domain}'":
+        return [f"/config.js: config.hosts.domain is {given}, the entry gives {domain}"]
+    return []
+
+
+def stun_request(transaction: bytes) -> bytes:
+    """A Binding request with no attribute, the magic cookie and
+    ``transaction`` (12 bytes)."""
+    return struct.pack("!HHI", BINDING_REQUEST, 0, STUN_COOKIE) + transaction
+
+
+def stun_outcome(transaction: bytes, answer: bytes) -> str:
+    """``success``, or what is wrong with ``answer`` to the request of
+    ``transaction``: a Binding success response of it, with the message's own
+    length and an XOR-MAPPED-ADDRESS -- the address coturn saw."""
+    if len(answer) < 20:
+        return "not a STUN message"
+    kind, length, cookie = struct.unpack("!HHI", answer[:8])
+    if cookie != STUN_COOKIE:
+        return "no magic cookie"
+    if answer[8:20] != transaction:
+        return "another transaction id"
+    if kind == BINDING_ERROR:
+        return "a Binding error response"
+    if kind != BINDING_SUCCESS:
+        return f"not a Binding answer ({kind:#06x})"
+    if length != len(answer) - 20:
+        return "a length that is not the message's"
+    attributes = answer[20:]
+    offset = 0
+    while offset + 4 <= len(attributes):
+        kind, size = struct.unpack("!HH", attributes[offset : offset + 4])
+        if kind == XOR_MAPPED_ADDRESS:
+            return "success"
+        offset += 4 + (size + 3) // 4 * 4
+    return "no XOR-MAPPED-ADDRESS"
+
+
+def stun_binding(
+    port: int, attempts: int = STUN_ATTEMPTS, timeout_s: float = STUN_TIMEOUT_S
+) -> str:
+    """STUN Binding to ``STUN_ADDRESS:port`` over UDP: ``success`` or why
+    not."""
+    transaction = secrets.token_bytes(12)
+    request = stun_request(transaction)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout_s)
+        for _ in range(attempts):
+            sock.sendto(request, (STUN_ADDRESS, port))
+            try:
+                answer, _ = sock.recvfrom(2048)
+            except TimeoutError:
+                continue
+            except ConnectionRefusedError:
+                return "refused"
+            return stun_outcome(transaction, answer)
+    return f"no answer in {attempts} tries of {timeout_s:g} s"
+
+
+class Xmpp:
+    """A client of prosody over BOSH through web, stdlib only, connected by
+    what an entry gives (DM-297), as lib-jitsi-meet connects: the path and
+    query of ``service_url`` (its ``?room=``, which ``mod_end_conference``
+    needs) with ``&token=`` added (``xmpp.ts:212-215``), the XMPP domain and
+    the domain of the rooms of the answer, jicofo at ``focus.<domain>``
+    (``moderator.js:104-108``); SASL ``ANONYMOUS``, a resource bound. The
+    host of the address is the runner's port of web: TLS ends at the edge."""
+
+    def __init__(self, given: dict[str, object]) -> None:
+        address = signalling_path(str(given["service_url"]))
+        self.address = with_token(address, str(given["token"]))
+        self.domain = str(given["xmpp_domain"])
+        self.muc = str(given["muc_domain"])
+        self.focus = f"focus.{self.domain}"
+        self.end = f"endconference.{self.domain}"
         self.rid = secrets.randbelow(10**9) + 10**6
         self.sid = ""
         self.inbox: list[ET.Element] = []
@@ -510,7 +672,7 @@ class Xmpp:
         status, answer = request(
             WEB,
             "POST",
-            f"/http-bind{self.query}",
+            self.address,
             f"<body rid='{self.rid}'{sid} xmlns='{BOSH}' {attrs}>{payload}</body>",
         )
         if status != 200:
@@ -527,7 +689,7 @@ class Xmpp:
 
     def open(self) -> None:
         self.inbox += self._post(
-            f"to='{JWT_XMPP_DOMAIN}' xml:lang='en' wait='10' hold='1'"
+            f"to='{self.domain}' xml:lang='en' wait='10' hold='1'"
             " ver='1.6' xmpp:version='1.0' xmlns:xmpp='urn:xmpp:xbosh'"
         )
         self.send(f"<auth xmlns='{SASL}' mechanism='ANONYMOUS'/>")
@@ -536,7 +698,7 @@ class Xmpp:
             raise SystemExit("XMPP: the token of app was not taken")
         self.inbox.clear()
         self.inbox += self._post(
-            f"to='{JWT_XMPP_DOMAIN}' xml:lang='en' xmpp:restart='true'"
+            f"to='{self.domain}' xml:lang='en' xmpp:restart='true'"
             " xmlns:xmpp='urn:xmpp:xbosh'"
         )
         self.send(
@@ -557,9 +719,9 @@ class Xmpp:
     def conference(self, room: str, iq_id: str) -> ET.Element:
         """The conference IQ to jicofo -- what mod_reservations asks app on."""
         self.send(
-            f"<iq xmlns='{XMPP_CLIENT}' type='set' to='{FOCUS}' id='{iq_id}'>"
+            f"<iq xmlns='{XMPP_CLIENT}' type='set' to='{self.focus}' id='{iq_id}'>"
             f"<conference xmlns='http://jitsi.org/protocol/focus'"
-            f" room='{room}@{MUC}' machine-uid='ci'/></iq>"
+            f" room='{room}@{self.muc}' machine-uid='ci'/></iq>"
         )
         return self.wait(
             lambda e: e.tag == f"{{{XMPP_CLIENT}}}iq" and e.get("id") == iq_id
@@ -569,7 +731,7 @@ class Xmpp:
         """In the room; (affiliation, role) the room gave. A presence of type
         error from the same address is a refusal, never an entry."""
         self.send(
-            f"<presence xmlns='{XMPP_CLIENT}' to='{room}@{MUC}/{nick}'>"
+            f"<presence xmlns='{XMPP_CLIENT}' to='{room}@{self.muc}/{nick}'>"
             "<x xmlns='http://jabber.org/protocol/muc'/></presence>"
         )
         answer = self.wait(
@@ -583,7 +745,7 @@ class Xmpp:
     def leave(self, room: str, nick: str) -> None:
         self.send(
             f"<presence xmlns='{XMPP_CLIENT}' type='unavailable'"
-            f" to='{room}@{MUC}/{nick}'/>"
+            f" to='{room}@{self.muc}/{nick}'/>"
         )
 
     def answer_sets(self) -> None:
@@ -626,7 +788,7 @@ class Xmpp:
 
     def end_conference(self) -> None:
         self.send(
-            f"<message xmlns='{XMPP_CLIENT}' to='{END_CONFERENCE}'>"
+            f"<message xmlns='{XMPP_CLIENT}' to='{self.end}'>"
             "<end_conference/></message>"
         )
 
@@ -661,12 +823,20 @@ def _feed_until(
     raise SystemExit(f"the feed: {what} did not come in time")
 
 
-def chain(folder: Path) -> list[str]:
+def chain(folder: Path, client: str) -> list[str]:
     """A meeting made by API, its host in by the token over BOSH: the
     conference IQ makes prosody ask app (the reservation), joining writes
     ``entered``, leaving ``left``; in again and ``<end_conference/>`` --
-    ``closed`` by ``host``. Every fact read back from ``/v1/events``."""
+    ``closed`` by ``host``. Every fact read back from ``/v1/events``.
+
+    Every client connects by what its entry gives (DM-297): the fields are
+    in form for the stack's host, the XMPP domain is ``hosts.domain`` of
+    ``/config.js`` (``client``), coturn answers STUN Binding on the port
+    given; ``?room=`` of the address is what makes the host's
+    ``<end_conference/>`` close the meeting."""
     key = (folder / "consumer_keys").read_text("utf-8").split(":", 1)[1].strip()
+    public = _env(folder)["MEET_PUBLIC_HOST"]
+    problems: list[str] = []
     closes = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     meeting = _api(
         key, "POST", "/v1/meetings", {"closes_at": closes, "max_participants": 2}
@@ -674,7 +844,7 @@ def chain(folder: Path) -> list[str]:
     meeting_id = str(meeting["id"])
     host = "ci-host"
 
-    def entry(role: str) -> tuple[str, str]:
+    def entry(role: str) -> tuple[dict[str, object], str]:
         given = _api(
             key,
             "POST",
@@ -685,7 +855,9 @@ def chain(folder: Path) -> list[str]:
                 "display_name": "ci",
             },
         )
-        return str(given["token"]), str(given["room"])
+        found = connection_problems(given, public)
+        problems.extend(f"the entry of a {role}: {problem}" for problem in found)
+        return given, str(given["room"])
 
     def movement(kind: str) -> Callable[[dict[str, object]], bool]:
         return lambda e: (
@@ -700,9 +872,16 @@ def chain(folder: Path) -> list[str]:
             kind = answer.get("type")
             raise SystemExit(f"prosody: the conference IQ {iq_id} was answered {kind}")
 
-    problems: list[str] = []
-    token, room = entry("host")
-    first = Xmpp(token, room)
+    given, room = entry("host")
+    problems += client_domain_problems(client, str(given["xmpp_domain"]))
+    port = stun_port(given, public)
+    if port is not None:
+        outcome = stun_binding(port)
+        line = f"coturn, STUN Binding on {port}/udp: {outcome}"
+        print(line)
+        if outcome != "success":
+            problems.append(line)
+    first = Xmpp(given)
     first.open()
     conference(first, room, "c1")
     first.join(room, "ci1")
@@ -713,16 +892,16 @@ def chain(folder: Path) -> list[str]:
 
     # The participant first and alone: nobody may make it an owner, not as
     # "the first in", not as one who logged in to jicofo (FIX 2).
-    token, room = entry("participant")
-    third = Xmpp(token, room)
+    given, room = entry("participant")
+    third = Xmpp(given)
     third.open()
     conference(third, room, "c2")
     roles = third.join(room, "ci2")
     if roles[1] != "participant":
         problems.append(f"a participant first in is {roles}, no participant")
 
-    token, room = entry("host")
-    second = Xmpp(token, room)
+    given, room = entry("host")
+    second = Xmpp(given)
     second.open()
     conference(second, room, "c3")
     roles = second.join(room, "ci3")
@@ -831,7 +1010,7 @@ def selftest() -> int:
     for name, text in taken.items():
         if client_problems(text):
             wrong.append(f"the client with {name}")
-    muc = f"xmlns='{XMPP_CLIENT}' from='r@{MUC}/n'"
+    muc = f"xmlns='{XMPP_CLIENT}' from='r@{XMPP_MUC_DOMAIN}/n'"
     item = f"<x xmlns='{MUC_USER}'><item affiliation='{{}}' role='{{}}'/></x>"
     presences = {
         ("available", "owner", "moderator"): f"<presence {muc}>"
@@ -916,11 +1095,154 @@ def selftest() -> int:
             wrong.append(f"the build of app without {name}")
     if built[-1] != "app" or "build" not in built:
         wrong.append("the build of something else than app")
+    wrong += _connection_selftest()
+    wrong += _stun_selftest()
     for name in wrong:
         print(f"selftest: {name} came out wrong", file=sys.stderr)
     if not wrong:
-        print("selftest: answers, modules, the build of app and the client read right")
+        print(
+            "selftest: answers, modules, the build of app, the client, the fields"
+            " of an entry and STUN read right"
+        )
     return 1 if wrong else 0
+
+
+def _connection_selftest() -> list[str]:
+    """The fields of an entry, the address a client asks web at, the
+    ``hosts.domain`` of ``/config.js``."""
+    wrong: list[str] = []
+    host, room = "Meet.CI.test", "0b4f7c1e-6d2a-4c3b-9e8f-1a2b3c4d5e6f"
+    good: dict[str, object] = {
+        "token": "a.b-c_d",
+        "room": room,
+        "service_url": f"https://meet.ci.test/http-bind?room={room}",
+        "xmpp_domain": "meet.jitsi",
+        "muc_domain": "muc.meet.jitsi",
+        "stun_urls": ["stun:meet.ci.test:3478"],
+    }
+    if connection_problems(good, host) or stun_port(good, host) != 3478:
+        wrong.append("an entry as it should be")
+    url = str(good["service_url"])
+    refused: dict[str, dict[str, object]] = {
+        "an address without ?room=": {"service_url": url.split("?")[0]},
+        "an address of another room": {"service_url": url.replace("0b4f", "1b4f")},
+        "an address with more in its query": {"service_url": url + "&x=1"},
+        "an address over http": {"service_url": url.replace("https", "http")},
+        "an address of another host": {"service_url": url.replace("ci.test", "x")},
+        "an address with the host in upper case": {
+            "service_url": url.replace("meet.ci", "Meet.CI")
+        },
+        "an address of another path": {"service_url": url.replace("bind", "bound")},
+        "no address": {"service_url": None},
+        "a room in upper case": {
+            "room": room.upper(),
+            "service_url": url.replace(room, room.upper()),
+        },
+        "no XMPP domain": {"xmpp_domain": ""},
+        "no domain of rooms": {"muc_domain": None},
+        "two STUN": {"stun_urls": ["stun:meet.ci.test:3478"] * 2},
+        "no STUN": {"stun_urls": []},
+        "a STUN as a string": {"stun_urls": "stun:meet.ci.test:3478"},
+        "a STUN of another host": {"stun_urls": ["stun:meet.other:3478"]},
+        "a STUN in upper case": {"stun_urls": ["stun:Meet.CI.test:3478"]},
+        "a STUN without a port": {"stun_urls": ["stun:meet.ci.test"]},
+        "a STUN on port 0": {"stun_urls": ["stun:meet.ci.test:0"]},
+        "a TURN for a STUN": {"stun_urls": ["turn:meet.ci.test:3478"]},
+    }
+    for name, change in refused.items():
+        if not connection_problems({**good, **change}, host):
+            wrong.append(f"an entry with {name}")
+    address = with_token(signalling_path(url), "a.b-c_d")
+    if address != f"/http-bind?room={room}&token=a.b-c_d":
+        wrong.append(f"the address asked: {address}")
+    if with_token(signalling_path(url.split("?")[0]), "t") != "/http-bind?token=t":
+        wrong.append("the address asked without a query")
+    client = (
+        "var config = {};\n\nconfig.hosts = {};\n"
+        "config.hosts.domain = 'meet.jitsi';\n\n"
+        'var subdomain = \'<!--# echo var="subdomain" default="" -->\';\n'
+        "config.hosts.muc = 'muc.' + subdomain + 'meet.jitsi';\n"
+    )
+    if client_domain_problems(client, "meet.jitsi"):
+        wrong.append("the domain of /config.js as the entry gives it")
+    for name, (text, domain) in {
+        "another domain given": (client, "meet.other"),
+        "another domain served": (
+            client.replace("'meet.jitsi';", "'x';"),
+            "meet.jitsi",
+        ),
+        "no domain served": (
+            client.replace("config.hosts.domain", "// x"),
+            "meet.jitsi",
+        ),
+        "a domain in a form not read": (
+            client.replace("'meet.jitsi';", "'meet.' + 'jitsi';"),
+            "meet.jitsi",
+        ),
+        "nothing served": ("", "meet.jitsi"),
+    }.items():
+        if not client_domain_problems(text, domain):
+            wrong.append(f"the domain of /config.js with {name}")
+    return wrong
+
+
+def _binding_answer(transaction: bytes, kind: int, *attributes: bytes) -> bytes:
+    body = b"".join(attributes)
+    return struct.pack("!HHI", kind, len(body), STUN_COOKIE) + transaction + body
+
+
+def _stun_selftest() -> list[str]:
+    """The reading of a STUN answer, and a Binding over a real UDP socket to
+    a responder here: one that loses the first request, one that never
+    answers."""
+    wrong: list[str] = []
+    tid = bytes(range(12))
+    mapped = struct.pack("!HHBBHI", XOR_MAPPED_ADDRESS, 8, 0, 1, 0x1234, 0x01020304)
+    software = struct.pack("!HH", 0x8022, 5) + b"cotur" + b"\0\0\0"
+    request = stun_request(tid)
+    if len(request) != 20 or request[:2] != b"\x00\x01" or request[8:] != tid:
+        wrong.append("the Binding request")
+    good = _binding_answer(tid, BINDING_SUCCESS, software, mapped)
+    if stun_outcome(tid, good) != "success":
+        wrong.append("a Binding success response")
+    refused = {
+        "a Binding error response": _binding_answer(tid, BINDING_ERROR, mapped),
+        "another transaction id": _binding_answer(bytes(12), BINDING_SUCCESS, mapped),
+        "no magic cookie": good[:4] + b"\0\0\0\0" + good[8:],
+        "no XOR-MAPPED-ADDRESS": _binding_answer(tid, BINDING_SUCCESS, software),
+        "a request for an answer": _binding_answer(tid, BINDING_REQUEST, mapped),
+        "a length that is not the message's": good[:-4],
+        "a short message": good[:19],
+        "nothing": b"",
+    }
+    for name, answer in refused.items():
+        if stun_outcome(tid, answer) == "success":
+            wrong.append(f"a STUN answer with {name}")
+
+    def responder(sock: socket.socket, lose: int, done: threading.Event) -> None:
+        seen = 0
+        while not done.is_set():
+            try:
+                data, peer = sock.recvfrom(2048)
+            except TimeoutError:
+                continue
+            seen += 1
+            if seen > lose:
+                sock.sendto(_binding_answer(data[8:20], BINDING_SUCCESS, mapped), peer)
+
+    for lose, expected in ((1, "success"), (10**6, "no answer")):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind((STUN_ADDRESS, 0))
+            sock.settimeout(0.05)
+            done = threading.Event()
+            thread = threading.Thread(target=responder, args=(sock, lose, done))
+            thread.start()
+            outcome = stun_binding(sock.getsockname()[1], attempts=3, timeout_s=0.3)
+            done.set()
+            thread.join()
+        if not outcome.startswith(expected):
+            wrong.append(f"a Binding to a responder losing {lose}: {outcome}")
+    return wrong
 
 
 def main(argv: Sequence[str]) -> int:

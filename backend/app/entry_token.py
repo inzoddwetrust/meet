@@ -18,6 +18,13 @@
 The three constants are the values the Jitsi stack (DM-178) gives prosody as
 ``JWT_APP_ID``, ``JWT_ACCEPTED_AUDIENCES`` and ``XMPP_DOMAIN``; they live here
 only. The signing secret is ``MEET_JWT_SECRET`` on both sides.
+
+What a client connects to the stack with (DM-297), given with every entry:
+the XMPP domain (``JWT_XMPP_DOMAIN``), the domain of the rooms
+(``XMPP_MUC_DOMAIN``, the stack's ``XMPP_MUC_DOMAIN``) and the port of the
+stack's own STUN, coturn's (``STUN_PORT``: its ``--listening-port``, published
+as it is, and prosody's ``TURN_PORT``). They live here only too;
+``ci/check_config.py`` checks the compose file against all of them.
 """
 
 import base64
@@ -30,6 +37,8 @@ from datetime import UTC, datetime, timedelta
 JWT_APP_ID = "meet"
 JWT_AUDIENCE = "meet"
 JWT_XMPP_DOMAIN = "meet.jitsi"
+XMPP_MUC_DOMAIN = "muc.meet.jitsi"
+STUN_PORT = 3478
 ENTRY_TOKEN_TTL_S = 300
 HEADER = {"alg": "HS256", "typ": "JWT"}
 

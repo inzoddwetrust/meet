@@ -6,7 +6,7 @@
 A key of the configuration lives in several places at once (par0 14): ``env``
 of ``primer.yaml``, the compose file, the settings of the app. ``pridem check``
 reads ``primer.yaml`` and compose each by the machine's rules, but not every
-place against the others. This check does, four ways:
+place against the others. This check does, five ways:
 
 a) every key of ``env`` is a variable of the compose file of a stack (``${KEY``)
    or a secret file (``asked`` with ``file``: no variable, read by its path);
@@ -20,7 +20,13 @@ d) prosody takes the entry tokens app signs (DM-176, DM-178): in the
    environment of the compose service ``prosody``, ``JWT_APP_ID`` and
    ``JWT_ACCEPTED_ISSUERS`` are ``JWT_APP_ID`` of ``app/entry_token.py``,
    ``JWT_ACCEPTED_AUDIENCES`` its ``JWT_AUDIENCE``, ``XMPP_DOMAIN`` its
-   ``JWT_XMPP_DOMAIN``, and ``JWT_APP_SECRET`` the variable app signs with.
+   ``JWT_XMPP_DOMAIN``, and ``JWT_APP_SECRET`` the variable app signs with;
+e) the stack is what an entry tells a client to connect to (DM-297): the
+   ``XMPP_DOMAIN`` of prosody, jicofo, jvb and web is ``JWT_XMPP_DOMAIN`` of
+   ``app/entry_token.py``, the ``XMPP_MUC_DOMAIN`` of prosody, jicofo and web
+   its ``XMPP_MUC_DOMAIN``; its ``STUN_PORT`` is the ``--listening-port`` of
+   the service ``turn``, published as it is over UDP (``<p>:<p>/udp``), and
+   the ``TURN_PORT`` prosody gives clients.
 
 The names of ``primer.yaml`` against compose (``app.service``,
 ``test.services``) and the ports of ``host.ports`` against what compose
@@ -58,6 +64,22 @@ PROSODY_TOKEN = {
 # The secret both sides use: prosody's JWT_APP_SECRET is the variable app
 # reads as MEET_JWT_SECRET.
 TOKEN_SECRET = ("JWT_APP_SECRET", "${MEET_JWT_SECRET:?}")
+
+# What an entry tells a client to connect to (DM-297), against the stack:
+# service -> its variable -> the constant of ENTRY_MODULE it must hold. Every
+# service of Jitsi that names a domain names the same ones.
+STACK_DOMAINS = {
+    "prosody": {"XMPP_DOMAIN": "JWT_XMPP_DOMAIN", "XMPP_MUC_DOMAIN": "XMPP_MUC_DOMAIN"},
+    "jicofo": {"XMPP_DOMAIN": "JWT_XMPP_DOMAIN", "XMPP_MUC_DOMAIN": "XMPP_MUC_DOMAIN"},
+    "jvb": {"XMPP_DOMAIN": "JWT_XMPP_DOMAIN"},
+    "web": {"XMPP_DOMAIN": "JWT_XMPP_DOMAIN", "XMPP_MUC_DOMAIN": "XMPP_MUC_DOMAIN"},
+}
+# The STUN of the stack is coturn's: the port it listens on, published as it
+# is over UDP, and the port prosody gives clients for TURN.
+TURN_SERVICE = "turn"
+STUN_CONSTANT = "STUN_PORT"
+LISTENING_PORT = "--listening-port="
+PROSODY_TURN_PORT = "TURN_PORT"
 
 # A secret file of env -> the module that reads it and the constant of its
 # path there (par0 14: the app reads a secret file by the path of primer.yaml).
@@ -125,7 +147,7 @@ def _module_constant(root: Path, module_file: str, name: str) -> object:
 
 
 def secret_file_problems(root: Path, env: dict[str, object]) -> list[str]:
-    """(d): every secret file of ``env`` is read at its path, and only they."""
+    """(c): every secret file of ``env`` is read at its path, and only they."""
     problems: list[str] = []
     files = {
         key: _mapping(_mapping(raw, f"env.{key}")["file"], f"env.{key}.file")
@@ -158,7 +180,7 @@ def _environment_values(service: dict[str, object]) -> dict[str, str]:
 
 
 def token_problems(root: Path, prosody: dict[str, object]) -> list[str]:
-    """(e): prosody's variables hold the constants of the entry token."""
+    """(d): prosody's variables hold the constants of the entry token."""
     problems: list[str] = []
     values = _environment_values(prosody)
     for variable, constant in PROSODY_TOKEN.items():
@@ -172,6 +194,55 @@ def token_problems(root: Path, prosody: dict[str, object]) -> list[str]:
     if values.get(variable) != expected:
         problems.append(
             f"prosody {variable} is {values.get(variable)!r}, not {expected!r}"
+        )
+    return problems
+
+
+def connection_problems(root: Path, services: dict[str, object]) -> list[str]:
+    """(e): the domains of every service of Jitsi and the port of coturn are
+    the constants an entry gives a client."""
+    problems: list[str] = []
+    for name, variables in STACK_DOMAINS.items():
+        if name not in services:
+            problems.append(f"no compose service {name}: its domains are unchecked")
+            continue
+        values = _environment_values(_mapping(services[name], name))
+        for variable, constant in variables.items():
+            expected = str(_module_constant(root, ENTRY_MODULE, constant))
+            if values.get(variable) != expected:
+                problems.append(
+                    f"{name} {variable} is {values.get(variable)!r},"
+                    f" {ENTRY_MODULE} {constant} is {expected!r}"
+                )
+    port = str(_module_constant(root, ENTRY_MODULE, STUN_CONSTANT))
+    if TURN_SERVICE not in services:
+        return [*problems, f"no compose service {TURN_SERVICE}: STUN is unchecked"]
+    turn = _mapping(services[TURN_SERVICE], TURN_SERVICE)
+    command = turn.get("command")
+    arguments = [str(a) for a in command] if isinstance(command, list) else []
+    listening = [
+        a.removeprefix(LISTENING_PORT)
+        for a in arguments
+        if a.startswith(LISTENING_PORT)
+    ]
+    if listening != [port]:
+        problems.append(
+            f"{TURN_SERVICE} listens on {listening or 'no --listening-port'},"
+            f" {ENTRY_MODULE} {STUN_CONSTANT} is {port}"
+        )
+    published = turn.get("ports")
+    ports = [str(p) for p in published] if isinstance(published, list) else []
+    if f"{port}:{port}/udp" not in ports:
+        problems.append(
+            f"{TURN_SERVICE} does not publish {port}:{port}/udp,"
+            f" {ENTRY_MODULE} {STUN_CONSTANT} is {port}"
+        )
+    prosody = _environment_values(_mapping(services.get(PROSODY_SERVICE, {}), "p"))
+    if prosody.get(PROSODY_TURN_PORT) != port:
+        problems.append(
+            f"{PROSODY_SERVICE} {PROSODY_TURN_PORT} is"
+            f" {prosody.get(PROSODY_TURN_PORT)!r},"
+            f" {ENTRY_MODULE} {STUN_CONSTANT} is {port}"
         )
     return problems
 
@@ -229,6 +300,7 @@ def collect(root: Path) -> list[str]:
             problems += token_problems(
                 root, _mapping(services[PROSODY_SERVICE], PROSODY_SERVICE)
             )
+            problems += connection_problems(root, services)
 
     for key, raw in env.items():
         source = _mapping(raw, f"env.{key}")
@@ -335,6 +407,33 @@ def _prosody_variable(variable: str, value: str) -> Callable[[Path], None]:
     return plant
 
 
+def _in_service(service: str, old: str, new: str) -> Callable[[Path], None]:
+    """Replace ``old`` by ``new`` once, inside the block of one compose
+    service only: the same variable stands in several services."""
+
+    def plant(root: Path) -> None:
+        file = root / "docker-compose.yml"
+        text = file.read_text(encoding="utf-8")
+        block = re.search(rf"^  {service}:\n(?:(?:    .*|\s*)\n)*", text, re.MULTILINE)
+        if block is None:
+            return
+        part = block.group(0).replace(old, new, 1)
+        file.write_text(
+            text[: block.start()] + part + text[block.end() :], encoding="utf-8"
+        )
+
+    return plant
+
+
+def _entry_constant(old: str, new: str) -> Callable[[Path], None]:
+    def plant(root: Path) -> None:
+        file = root / ENTRY_MODULE
+        text = file.read_text(encoding="utf-8")
+        file.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+    return plant
+
+
 def _token_constant(root: Path) -> None:
     file = root / ENTRY_MODULE
     text = file.read_text(encoding="utf-8")
@@ -359,6 +458,45 @@ DEFECTS: dict[str, Callable[[Path], None]] = {
         "JWT_APP_SECRET", "${TURN_SECRET:?}"
     ),
     "the token's constant differs": _token_constant,
+    "jicofo's XMPP domain differs": _in_service(
+        "jicofo", "XMPP_DOMAIN: meet.jitsi", "XMPP_DOMAIN: meet.test"
+    ),
+    "jvb's XMPP domain differs": _in_service(
+        "jvb", "XMPP_DOMAIN: meet.jitsi", "XMPP_DOMAIN: meet.test"
+    ),
+    "web's XMPP domain differs": _in_service(
+        "web", "XMPP_DOMAIN: meet.jitsi", "XMPP_DOMAIN: meet.test"
+    ),
+    "prosody's MUC domain differs": _in_service(
+        "prosody", "XMPP_MUC_DOMAIN: muc.meet.jitsi", "XMPP_MUC_DOMAIN: c.meet.jitsi"
+    ),
+    "jicofo's MUC domain differs": _in_service(
+        "jicofo", "XMPP_MUC_DOMAIN: muc.meet.jitsi", "XMPP_MUC_DOMAIN: c.meet.jitsi"
+    ),
+    "web's MUC domain differs": _in_service(
+        "web", "XMPP_MUC_DOMAIN: muc.meet.jitsi", "XMPP_MUC_DOMAIN: c.meet.jitsi"
+    ),
+    "web without its MUC domain": _in_service(
+        "web", "      XMPP_MUC_DOMAIN: muc.meet.jitsi\n", ""
+    ),
+    "the constant of the MUC domain differs": _entry_constant(
+        'XMPP_MUC_DOMAIN = "muc.meet.jitsi"', 'XMPP_MUC_DOMAIN = "c.meet.jitsi"'
+    ),
+    "prosody's TURN port differs": _in_service(
+        "prosody", 'TURN_PORT: "3478"', 'TURN_PORT: "3479"'
+    ),
+    "coturn listens on another port": _in_service(
+        "turn", "--listening-port=3478", "--listening-port=3479"
+    ),
+    "coturn listens on its default port": _in_service(
+        "turn", '      - "--listening-port=3478"\n', ""
+    ),
+    "coturn publishes another UDP port": _in_service(
+        "turn", '"3478:3478/udp"', '"3479:3478/udp"'
+    ),
+    "the constant of the STUN port differs": _entry_constant(
+        "STUN_PORT = 3478", "STUN_PORT = 3479"
+    ),
 }
 
 # planted clean change -> the change; each must pass.
