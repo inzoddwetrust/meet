@@ -903,6 +903,7 @@ def selftest() -> int:
     for name, given in {
         "made a moderator later": [*plain, ("available", "none", "moderator")],
         "made an owner": [*plain, ("available", "owner", "participant")],
+        "made an admin": [*plain, ("available", "admin", "participant")],
         "never seen": [],
     }.items():
         if not participant_problems(given):

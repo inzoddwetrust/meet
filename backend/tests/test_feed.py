@@ -19,6 +19,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from starlette.types import ASGIApp
 
+import app.api as feed_api
 import app.store as store
 from app.api import encode_cursor
 from app.config import Settings
@@ -429,40 +430,101 @@ def test_an_event_during_the_wait_is_given_before_the_wait_ends(
     assert took < 4.0
 
 
-def test_a_wait_holds_no_transaction_open(
-    app: ASGIApp, alpha: dict[str, str], migrated_db: str
-) -> None:
-    """Between its reads a long poll has no transaction -- not even an idle
-    one: each read is its own short transaction."""
+# The watcher counts sessions of this database, but itself and the test's own
+# control, whose transaction is older than this: a read of the feed is one
+# short transaction (milliseconds), a transaction kept across the wait grows
+# to its whole length -- in any state, active or idle.
+OLD_TX_S = 1.0
+OLD_TRANSACTIONS = text(
+    """
+    SELECT
+      count(*) FILTER (WHERE pid <> :control),
+      count(*) FILTER (WHERE pid = :control)
+    FROM pg_stat_activity
+    WHERE datname = current_database() AND pid <> pg_backend_pid()
+      AND backend_type = 'client backend'
+      AND now() - xact_start > make_interval(secs => :old)
+    """
+)
 
-    async def run() -> list[int]:
+
+def test_a_wait_keeps_no_transaction_across_its_reads(
+    app: ASGIApp,
+    alpha: dict[str, str],
+    migrated_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long poll keeps no transaction across its reads: each read is a
+    transaction of its own, and none lives as long as a second.
+
+    Replaced by DM-318: the test before counted sessions ``idle in
+    transaction`` and required none. That is false of a lawful read: the
+    reads of one pass are one short transaction, idle between its queries,
+    and the watcher -- on the same asyncio loop as the app -- now and then
+    got its turn in exactly that gap (about 1 run in 5). What tells a pass
+    from a transaction kept across the wait is its age (``xact_start``), in
+    any state: milliseconds against seconds.
+
+    What shows the watcher is not blind: the test's own control transaction,
+    opened before the request and kept to its end, is seen older than the
+    threshold by the same query; a sample comes 1.25 s or later after the
+    start; the request answers 200, empty, no sooner than ``wait``; the app
+    read at least 3 times. Passes are pauses + 1: in 2.5 s with pauses of
+    0.5 s, 3 passes hold while one pass lasts up to about 0.75 s; 5 would
+    hold only up to about 0.2 s -- a count the speed of CI would decide.
+    """
+    wait = 2.5
+    passes: list[int] = []
+    real_feed = store.feed  # the one app.api imported by name
+
+    async def counted(*args: object, **kwargs: object) -> object:
+        passes.append(1)
+        return await real_feed(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(feed_api, "feed", counted)
+
+    async def run() -> tuple[httpx.Response, float, list[tuple[float, int, int]]]:
         engine = make_engine(migrated_db)
         transport = httpx.ASGITransport(app=app)
-        seen: list[int] = []
+        samples: list[tuple[float, int, int]] = []
         try:
-            async with httpx.AsyncClient(transport=transport, base_url="http://m") as c:
+            async with (
+                engine.connect() as control,
+                httpx.AsyncClient(transport=transport, base_url="http://m") as c,
+            ):
+                await control.begin()
+                await control.execute(text("SELECT 1"))
+                raw = await control.get_raw_connection()
+                control_pid = raw.driver_connection.get_server_pid()  # type: ignore[union-attr]
+                started = time.monotonic()
                 waiting = asyncio.create_task(
-                    c.get("/v1/events", params={"wait": "2.5"}, headers=alpha)
+                    c.get("/v1/events", params={"wait": str(wait)}, headers=alpha)
                 )
-                for _ in range(8):
+                while not waiting.done():
                     await asyncio.sleep(0.25)
                     async with engine.connect() as watcher:
-                        found = await watcher.scalar(
-                            text(
-                                "SELECT count(*) FROM pg_stat_activity WHERE"
-                                " datname = current_database() AND pid <>"
-                                " pg_backend_pid() AND state = 'idle in transaction'"
+                        others, mine = (
+                            await watcher.execute(
+                                OLD_TRANSACTIONS,
+                                {"control": control_pid, "old": OLD_TX_S},
                             )
-                        )
-                    seen.append(int(found or 0))
-                await waiting
+                        ).one()
+                    samples.append((time.monotonic() - started, int(others), int(mine)))
+                response = await waiting
+                took = time.monotonic() - started
+                await control.rollback()
         finally:
             await engine.dispose()
-        return seen
+        return response, took, samples
 
-    seen = asyncio.run(run())
-    assert len(seen) == 8
-    assert max(seen) == 0
+    response, took, samples = asyncio.run(run())
+    assert response.status_code == 200
+    assert response.json() == {"events": [], "cursor": START}
+    assert took >= wait
+    assert len(passes) >= 3
+    assert any(at >= 1.25 for at, _, _ in samples)
+    assert any(mine == 1 for _, _, mine in samples)
+    assert [others for _, others, _ in samples if others] == []
 
 
 # -- a feed held back ------------------------------------------------------------
